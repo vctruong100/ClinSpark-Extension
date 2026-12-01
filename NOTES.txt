@@ -1,7 +1,7 @@
 Chrome Web Store Publication Notes - ClinSpark Extension
 
 Single purpose
-The extension packages three existing ClinSpark automation scripts into one Chrome extension. Each script runs only on its assigned ClinSpark environment and supports authorized workflow automation inside ClinSpark.
+The extension packages the production, Test, CRC fallback, and validation ClinSpark automation scripts. On the test host, Test Automator is the primary script and loads before CRC. CRC yields when Test is active; if using a CRC-only build, remove the Test script from the test-host content-script list and keep CRC there.
 
 Host permission justification
 The extension needs host access for:
@@ -32,9 +32,11 @@ Recommended update workflow
 6. Submit for review and publish after approval.
 
 Current extension version
-4.6.84
+4.7.0
 
 Content script mapping
 - ClinSpark Automator.js -> https://cenexel.clinspark.com/*
-- ClinSpark Test Automator.js -> https://cenexeltest.clinspark.com/*
+- ClinSpark Test Automator.js -> https://cenexeltest.clinspark.com/* (primary)
+- ClinSpark CRC Automator.js -> https://cenexeltest.clinspark.com/*
+- ClinSpark Segment Builder.js -> production and Test Activity Plan segment pages
 - ClinSpark Val Automator.js -> https://cenexel-val.clinspark.com/*

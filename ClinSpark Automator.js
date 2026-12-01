@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name        ClinSpark Automator
 // @namespace   vinh.activity.plan.state
-// @version     3.6.71
+// @version     3.6.82
 // @description Automate various tasks in ClinSpark platform
 // @match       https://cenexel.clinspark.com/*
 // @updateURL    https://raw.githubusercontent.com/vctruong100/Automator/main/ClinSpark%20Automator.js
@@ -4878,28 +4878,6 @@
         try { localStorage.removeItem(IFL_STORAGE_STUDIES_CACHE); } catch (e) {}
     }
 
-    function ifl_saveSelections(formItems) {
-        try {
-            var sel = {};
-            for (var i = 0; i < formItems.length; i++) {
-                if (formItems[i].importCopies && formItems[i].importCopies.length > 0) {
-                    sel[formItems[i].studyValue + "|" + formItems[i].formValue] = formItems[i].importCopies;
-                } else if (formItems[i].selected) {
-                    sel[formItems[i].studyValue + "|" + formItems[i].formValue] = true;
-                }
-            }
-            localStorage.setItem(IFL_STORAGE_SELECTIONS, JSON.stringify(sel));
-        } catch (e) {}
-    }
-
-    function ifl_loadSelections() {
-        try {
-            var raw = localStorage.getItem(IFL_STORAGE_SELECTIONS);
-            if (raw) return JSON.parse(raw);
-        } catch (e) {}
-        return {};
-    }
-
     function ifl_clearSelections() {
         try { localStorage.removeItem(IFL_STORAGE_SELECTIONS); } catch (e) {}
     }
@@ -5448,7 +5426,6 @@
         if (glass) injectThemeStylesIfNeeded();
 
         // State
-        var savedSelections = ifl_loadSelections();
         var formItems = [];
         var iflCopySeq = Date.now();
         function ifl_sourceKey(studyValue, formValue) {
@@ -5475,26 +5452,6 @@
                 itemGroups: (copy.itemGroups !== undefined) ? ifl_cloneItemGroups(copy.itemGroups) : null
             };
         }
-        function ifl_restoreImportCopies(source, savedValue) {
-            if (Array.isArray(savedValue)) {
-                var restored = [];
-                for (var ri = 0; ri < savedValue.length; ri++) {
-                    restored.push(ifl_makeImportCopy(source, savedValue[ri]));
-                }
-                return restored;
-            }
-            if (savedValue && typeof savedValue === "object") {
-                if (Array.isArray(savedValue.copies)) {
-                    var restoredCopies = [];
-                    for (var ci2 = 0; ci2 < savedValue.copies.length; ci2++) {
-                        restoredCopies.push(ifl_makeImportCopy(source, savedValue.copies[ci2]));
-                    }
-                    return restoredCopies;
-                }
-                return [ifl_makeImportCopy(source, savedValue)];
-            }
-            return savedValue ? [ifl_makeImportCopy(source, null)] : [];
-        }
         for (var si = 0; si < studies.length; si++) {
             for (var fi = 0; fi < studies[si].forms.length; fi++) {
                 var baseItem = {
@@ -5504,18 +5461,16 @@
                     formValue: studies[si].forms[fi].value,
                     originalName: studies[si].forms[fi].text
                 };
-                var savedForItem = savedSelections[ifl_sourceKey(baseItem.studyValue, baseItem.formValue)];
-                var importCopies = ifl_restoreImportCopies(baseItem, savedForItem);
                 formItems.push({
                     studyName: baseItem.studyName,
                     studyValue: baseItem.studyValue,
                     formName: baseItem.formName,
                     formValue: baseItem.formValue,
                     originalName: baseItem.originalName,
-                    newName: importCopies[0] ? importCopies[0].newName : baseItem.originalName,
-                    selected: importCopies.length > 0,
+                    newName: baseItem.originalName,
+                    selected: false,
                     lockOnSave: true,
-                    importCopies: importCopies,
+                    importCopies: [],
                     itemGroups: null
                 });
             }
@@ -5839,7 +5794,7 @@
             activeFormItem = item;
             activeImportCopy = copy;
             ifl_syncSourceSelection(item);
-            ifl_saveSelections(formItems);
+
             renderMidPanel();
             renderRightPanel();
             updateConfirmState();
@@ -5858,7 +5813,7 @@
                 activeImportCopy = item.importCopies[0] || null;
             }
             ifl_syncSourceSelection(item);
-            ifl_saveSelections(formItems);
+
             renderMidPanel();
             renderRightPanel();
             updateConfirmState();
@@ -5997,7 +5952,7 @@
                             studyObj.forms = newForms;
                             // Persist updated cache
                             ifl_saveStudiesCache(studies);
-                            ifl_saveSelections(formItems);
+
                             log("IFL: Re-scan Forms updated " + newForms.length + " forms for study=" + studyVal);
                             renderMidPanel();
                             updateConfirmState();
@@ -6066,7 +6021,7 @@
                                 iconE1.textContent = fi2.lockOnSave ? "\uD83D\uDD12" :  "\uD83D\uDD13";
                                 iconE1.style.opacity = fi2.lockOnSave ? "1" : "0.4";
                                 iconE1.title = fi2.lockOnSave ? "Locked - double click to unlock" : "Unlocked - double-clock to lock";
-                                ifl_saveSelections(formItems);
+
                                 renderRightPanel();
                                 log("IFL: lock toggled");
                             };
@@ -6088,7 +6043,7 @@
                                 activeImportCopy = null;
                                 ifl_syncSourceSelection(fItem);
                             }
-                            ifl_saveSelections(formItems);
+
                             renderMidPanel();
                             renderRightPanel();
                             updateConfirmState();
@@ -6118,7 +6073,7 @@
                                 }
                                 ifl_syncSourceSelection(fItem);
                                 cb.checked = !!(fItem.importCopies && fItem.importCopies.length > 0);
-                                ifl_saveSelections(formItems);
+
                                 renderMidPanel();
                                 renderRightPanel();
                                 updateConfirmState();
@@ -6141,7 +6096,7 @@
                                     ifl_syncModalToFormViaBgTab(loadCopy).then(function(groups) {
                                         iflSyncBusy = false;
                                         loadCopy.itemGroups = (groups !== null) ? groups : [];
-                                        ifl_saveSelections(formItems);
+
                                         log("IFL: collected " + loadCopy.itemGroups.length + " item groups for " + fItem.originalName);
                                         if (activeFormItem === fItem) renderRightPanel();
                                     }).catch(function(err) {
@@ -6199,13 +6154,13 @@
                     gCb.style.cssText = "width:14px;height:14px;accent-color:" + tc.accent + ";flex-shrink:0;";
                     gCb.onchange = function() {
                         g.included = gCb.checked;
-                        ifl_saveSelections(formItems);
+
                     };
                     var gInput = document.createElement("input");
                     gInput.type = "text";
                     gInput.value = g.newName;
                     gInput.style.cssText = "flex:1;padding:4px 6px;background:" + tc.inputBg + " !important;border:1px solid " + tc.inputBorder + ";border-radius:4px;color:" + tc.text + " !important;font-size:12px;font-weight:600;outline:none;-webkit-text-fill-color:" + tc.text + " !important;";
-                    gInput.oninput = function() { g.newName = gInput.value; ifl_saveSelections(formItems); };
+                    gInput.oninput = function() { g.newName = gInput.value;  };
                     gRow.appendChild(gCb);
                     gRow.appendChild(gInput);
                     section.appendChild(gRow);
@@ -6219,12 +6174,12 @@
                             iCb.type = "checkbox";
                             iCb.checked = itm.included;
                             iCb.style.cssText = "width:13px;height:13px;accent-color:" + tc.accent + ";flex-shrink:0;";
-                            iCb.onchange = function() { itm.included = iCb.checked; ifl_saveSelections(formItems); };
+                            iCb.onchange = function() { itm.included = iCb.checked;  };
                             var iInput = document.createElement("input");
                             iInput.type = "text";
                             iInput.value = itm.newName;
                             iInput.style.cssText = "flex:1;padding:3px 6px;background:" + tc.inputBg + " !important;border:1px solid " + tc.inputBorder + ";border-radius:4px;color:" + tc.text + " !important;font-size:11px;outline:none;-webkit-text-fill-color:" + tc.text + " !important;";
-                            iInput.oninput = function() { itm.newName = iInput.value; ifl_saveSelections(formItems); };
+                            iInput.oninput = function() { itm.newName = iInput.value;  };
                             iRow.appendChild(iCb);
                             iRow.appendChild(iInput);
                             section.appendChild(iRow);
@@ -6345,7 +6300,7 @@
             nameInput.oninput = function() {
                 copy.newName = nameInput.value;
                 ifl_syncSourceSelection(item);
-                ifl_saveSelections(formItems);
+
                 renderMidPanel();
             };
 
@@ -6358,7 +6313,7 @@
             lockCb.onchange = function() {
                 copy.lockOnSave = lockCb.checked;
                 ifl_syncSourceSelection(item);
-                ifl_saveSelections(formItems);
+
                 renderMidPanel();
             };
             var lockLabel = document.createElement("span");
@@ -6378,7 +6333,7 @@
                     ifl_syncModalToFormViaBgTab(loadingCopy).then(function(groups) {
                         iflSyncBusy = false;
                         loadingCopy.itemGroups = (groups !== null) ? groups : [];
-                        ifl_saveSelections(formItems);
+
                         if (activeImportCopy === loadingCopy) renderRightPanel();
                     }).catch(function(err) {
                         iflSyncBusy = false;
@@ -7146,6 +7101,7 @@
 
     async function runImportFromLibrary() {
         log("IFL: Import from Library started");
+        ifl_clearSelections();
         IFL_CANCELED = false;
         ifl_clearCancelRequest();
 
@@ -7225,6 +7181,7 @@
     var BPL_PENDING_ARCHIVE_REASON = "";
     var BPL_ARCHIVE_DEFERRED = false;
     var BPL_PENDING_ARCHIVE_CLEANUP = null;
+    var BPL_ADD_PROCESSING = false;
     var STORAGE_BPL_HIDE_EXISTING = "activityPlanState.bpl.hideExisting";
     var STORAGE_BPL_SHOW_UPDATED_ONLY = "activityPlanState.bpl.showUpdatedOnly";
     var STORAGE_BPL_WINDOW_DEFAULTS = "activityPlanState.bpl.windowDefaults";
@@ -11918,6 +11875,78 @@
         return mappedItems;
     }
 
+    function bplGetItemIdentityKey(item) {
+        return JSON.stringify([
+            normalizeSAText(item.segmentText || "").toLowerCase(),
+            normalizeSAText(item.eventText || "").toLowerCase(),
+            normalizeSAText(item.formText || "").toLowerCase()
+        ]);
+    }
+
+    function bplReadActivityIdentityCounts() {
+        var tbody = document.getElementById("saTableBody");
+        if (!tbody || !tbody.rows) return null;
+        var counts = {};
+        for (var i = 0; i < tbody.rows.length; i++) {
+            var cells = tbody.rows[i].cells;
+            if (!cells || cells.length < 4) continue;
+            var key = JSON.stringify([
+                normalizeSAText(cells[1].textContent || "").toLowerCase(),
+                normalizeSAText(cells[2].textContent || "").toLowerCase(),
+                normalizeSAText(cells[3].textContent || "").toLowerCase()
+            ]);
+            counts[key] = (counts[key] || 0) + 1;
+        }
+        return counts;
+    }
+
+    function bplInitializeRetryMetadata(mappedItems) {
+        var baselineCounts = bplReadActivityIdentityCounts();
+        var occurrenceCounts = {};
+        for (var i = 0; i < mappedItems.length; i++) {
+            var key = bplGetItemIdentityKey(mappedItems[i]);
+            var occurrence = occurrenceCounts[key] || 0;
+            mappedItems[i].retryIdentityKey = key;
+            mappedItems[i].retryIdentityOrdinal = occurrence;
+            mappedItems[i].retryBaselineCount = baselineCounts ? (baselineCounts[key] || 0) : null;
+            occurrenceCounts[key] = occurrence + 1;
+        }
+    }
+
+    async function bplWasSaveCommitted(item) {
+        if (!item || !item.saveAttempted) return false;
+        if (!item.retryIdentityKey || !Number.isInteger(item.retryIdentityOrdinal) ||
+            !Number.isInteger(item.retryBaselineCount)) {
+            return null;
+        }
+        var threshold = item.retryBaselineCount + item.retryIdentityOrdinal;
+        for (var attempt = 0; attempt < 4; attempt++) {
+            var counts = bplReadActivityIdentityCounts();
+            if (!counts) return null;
+            if ((counts[item.retryIdentityKey] || 0) > threshold) return true;
+            if (attempt < 3) await sleep(500);
+        }
+        return false;
+    }
+
+    function bplGetRetryableItemIndices(mappedItems) {
+        var indices = [];
+        for (var i = 0; i < mappedItems.length; i++) {
+            if (mappedItems[i].status === "Failed" || mappedItems[i].status === "Pending") {
+                indices.push(i);
+            }
+        }
+        return indices;
+    }
+
+    function persistBPLMappedItems(mappedItems) {
+        try {
+            localStorage.setItem(STORAGE_BPL_MAPPED_ITEMS, JSON.stringify(mappedItems));
+        } catch (e) {
+            log("PLAP Builder: could not persist item progress to browser storage");
+        }
+    }
+
     function createBPLProgressPopup(mappedItems) {
         var container = document.createElement("div");
         container.style.cssText = "display:flex;flex-direction:column;gap:12px;max-height:600px;";
@@ -11934,6 +11963,7 @@
             var failed = 0;
             var duplicate = 0;
             var skipped = 0;
+            var needsReview = 0;
             for (var i = 0; i < mappedItems.length; i++) {
                 var s = mappedItems[i].status;
                 if (s === "Pending") {
@@ -11948,6 +11978,8 @@
                     duplicate = duplicate + 1;
                 } else if (s === "Skipped") {
                     skipped = skipped + 1;
+                } else if (s === "Needs Review") {
+                    needsReview = needsReview + 1;
                 }
             }
             summaryDiv.innerHTML = "";
@@ -11958,7 +11990,8 @@
                 { label: "Success", value: success, color: "#4f4" },
                 { label: "Failed", value: failed, color: "#f44" },
                 { label: "Duplicate", value: duplicate, color: "#ff4" },
-                { label: "Skipped", value: skipped, color: "#f90" }
+                { label: "Skipped", value: skipped, color: "#f90" },
+                { label: "Needs Review", value: needsReview, color: "#ff9f43" }
             ];
             for (var j = 0; j < items.length; j++) {
                 var cell = document.createElement("div");
@@ -12011,6 +12044,8 @@
                     row.style.background = "#1a2a3a";
                 } else if (item.status === "Skipped") {
                     row.style.background = "#3a2a1a";
+                } else if (item.status === "Needs Review") {
+                    row.style.background = "#3a2a1a";
                 } else {
                     row.style.background = "#222";
                 }
@@ -12032,6 +12067,8 @@
                     statusSpan.style.color = "#9df";
                 } else if (item.status === "Skipped") {
                     statusSpan.style.color = "#f90";
+                } else if (item.status === "Needs Review") {
+                    statusSpan.style.color = "#ff9f43";
                 } else {
                     statusSpan.style.color = "#aaa";
                 }
@@ -12039,6 +12076,12 @@
                 row.appendChild(keySpan);
                 row.appendChild(statusSpan);
                 listContainer.appendChild(row);
+                if (item.message) {
+                    var message = document.createElement("div");
+                    message.textContent = item.message;
+                    message.style.cssText = "font-size:10px;color:#aaa;margin:-1px 0 4px 8px;line-height:1.35;";
+                    listContainer.appendChild(message);
+                }
             }
             updateSummary();
         }
@@ -12046,11 +12089,50 @@
         renderItems();
 
         var buttonRow = document.createElement("div");
-        buttonRow.style.cssText = "display:flex;justify-content:center;padding-top:8px;";
+        buttonRow.style.cssText = "display:flex;justify-content:center;gap:10px;padding-top:8px;";
 
+        var retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.textContent = "Retry Failed + Pending";
+        retryBtn.style.cssText = "display:none;padding:10px 18px;border-radius:6px;border:1px solid #3d9460;background:#1d6b3d;color:#fff;font-weight:600;cursor:pointer;";
         var stopBtn = document.createElement("button");
+        stopBtn.type = "button";
         stopBtn.textContent = "Stop";
         stopBtn.style.cssText = "padding:10px 24px;border-radius:6px;border:none;background:#dc3545;color:#fff;font-weight:600;cursor:pointer;";
+        var retryHandler = null;
+        var retryRequestActive = false;
+        retryBtn.addEventListener("click", function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!retryHandler || retryRequestActive || retryBtn.disabled) return;
+            var handler = retryHandler;
+            retryRequestActive = true;
+            retryBtn.disabled = true;
+            try {
+                Promise.resolve(handler()).then(function() {
+                    retryRequestActive = false;
+                    if (retryHandler) retryBtn.disabled = false;
+                }, function(err) {
+                    retryRequestActive = false;
+                    log("PLAP Builder: retry could not start - " + String(err && err.message ? err.message : err));
+                    statusDiv.textContent = "Retry could not start. Review the message and retry again.";
+                    loadingDiv.textContent = "Stopped";
+                    loadingDiv.style.color = "#f66";
+                    retryHandler = handler;
+                    retryBtn.disabled = false;
+                    retryBtn.style.display = "inline-flex";
+                });
+            } catch (err) {
+                retryRequestActive = false;
+                log("PLAP Builder: retry could not start - " + String(err && err.message ? err.message : err));
+                statusDiv.textContent = "Retry could not start. Review the message and retry again.";
+                loadingDiv.textContent = "Stopped";
+                loadingDiv.style.color = "#f66";
+                retryHandler = handler;
+                retryBtn.disabled = false;
+                retryBtn.style.display = "inline-flex";
+            }
+        });
         stopBtn.addEventListener("click", function() {
             BPL_CANCELLED = true;
             log("BPL: stopped by user (Stop button)");
@@ -12065,6 +12147,7 @@
             }
         });
 
+        buttonRow.appendChild(retryBtn);
         buttonRow.appendChild(stopBtn);
 
         container.appendChild(summaryDiv);
@@ -12076,40 +12159,84 @@
 
         var startTime = Date.now();
         var dots = 1;
-        var loadingInterval = setInterval(function() {
-            if (!BPL_PROGRESS_POPUP_REF || BPL_CANCELLED) {
-                clearInterval(loadingInterval);
-                return;
-            }
-            dots = (dots % 3) + 1;
-            var text = "Running";
-            for (var i = 0; i < dots; i++) {
-                text = text + ".";
-            }
-            loadingDiv.textContent = text;
-            var elapsed = Math.floor((Date.now() - startTime) / 1000);
-            durationDiv.textContent = "Duration: " + elapsed + "s";
-        }, 500);
+        var loadingInterval = null;
+        function startLoadingInterval() {
+            if (loadingInterval) clearInterval(loadingInterval);
+            loadingInterval = setInterval(function() {
+                if (!BPL_PROGRESS_POPUP_REF || BPL_CANCELLED) {
+                    clearInterval(loadingInterval);
+                    loadingInterval = null;
+                    return;
+                }
+                dots = (dots % 3) + 1;
+                var text = "Running";
+                for (var i = 0; i < dots; i++) {
+                    text = text + ".";
+                }
+                loadingDiv.textContent = text;
+                var elapsed = Math.floor((Date.now() - startTime) / 1000);
+                durationDiv.textContent = "Duration: " + elapsed + "s";
+            }, 500);
+        }
+        function stopLoadingInterval() {
+            if (loadingInterval) clearInterval(loadingInterval);
+            loadingInterval = null;
+        }
+        startLoadingInterval();
 
         return {
             element: container,
             updateStatus: function(text) {
                 statusDiv.textContent = text;
             },
-            updateItem: function(index, status) {
+            updateItem: function(index, status, message) {
                 if (mappedItems[index]) {
                     mappedItems[index].status = status;
+                    if (message !== undefined) mappedItems[index].message = message;
                     renderItems();
+                    persistBPLMappedItems(mappedItems);
                 }
             },
+            setRetry: function(handler) {
+                retryHandler = typeof handler === "function" ? handler : null;
+                var retryCount = bplGetRetryableItemIndices(mappedItems).length;
+                retryBtn.textContent = "Retry Failed + Pending (" + retryCount + ")";
+                retryBtn.style.display = retryHandler && retryCount ? "inline-flex" : "none";
+                retryBtn.disabled = !retryHandler || retryCount === 0;
+            },
+            setRunning: function(statusText) {
+                retryHandler = null;
+                retryBtn.style.display = "none";
+                retryBtn.disabled = true;
+                stopBtn.textContent = "Stop";
+                stopBtn.style.background = "#dc3545";
+                loadingDiv.textContent = "Running.";
+                loadingDiv.style.color = "#9df";
+                startTime = Date.now();
+                dots = 1;
+                if (statusText) statusDiv.textContent = statusText;
+                startLoadingInterval();
+            },
             setComplete: function() {
-                clearInterval(loadingInterval);
+                stopLoadingInterval();
+                retryHandler = null;
+                retryBtn.style.display = "none";
                 var elapsed = Math.floor((Date.now() - startTime) / 1000);
                 durationDiv.textContent = "Total Duration: " + elapsed + "s";
                 loadingDiv.textContent = "Done!";
                 loadingDiv.style.color = "#4f4";
                 stopBtn.textContent = "Close";
                 stopBtn.style.background = "#28a745";
+                updateSummary();
+            },
+            setStopped: function() {
+                stopLoadingInterval();
+                var elapsed = Math.floor((Date.now() - startTime) / 1000);
+                durationDiv.textContent = "Stopped after " + elapsed + "s";
+                loadingDiv.textContent = "Stopped";
+                loadingDiv.style.color = "#f66";
+                stopBtn.textContent = "Close";
+                stopBtn.style.background = "#666";
                 updateSummary();
             }
         };
@@ -12736,47 +12863,129 @@
         await startBPLAddProcess(addItems);
     }
 
-    async function startBPLAddProcess(mappedItems) {
-        var preAddReferenceReady = await bplExecutePreAddReferenceArchiveIfNeeded(mappedItems);
-        if (!preAddReferenceReady) {
+    async function startBPLAddProcess(mappedItems, retryProgressContent) {
+        if (BPL_ADD_PROCESSING) {
+            log("PLAP Builder: add/retry request ignored because an add batch is already running");
             return;
         }
-
-        var existingItems = [];
+        BPL_ADD_PROCESSING = true;
         try {
-            var raw = localStorage.getItem(STORAGE_BPL_EXISTING);
-            if (raw) {
-                existingItems = JSON.parse(raw);
-            }
-        } catch (e) {}
+            await runBPLAddProcess(mappedItems, retryProgressContent);
+        } finally {
+            BPL_ADD_PROCESSING = false;
+        }
+    }
 
-        mappedItems = createBPLMappedItemList(mappedItems, existingItems);
+    async function runBPLAddProcess(mappedItems, retryProgressContent) {
+        var isRetry = !!retryProgressContent;
+        if (!Array.isArray(mappedItems)) {
+            log("PLAP Builder: add batch has no mapped item list");
+            return;
+        }
+        var progressContent = retryProgressContent || null;
+
+        if (!isRetry) {
+            var preAddReferenceReady = await bplExecutePreAddReferenceArchiveIfNeeded(mappedItems);
+            if (!preAddReferenceReady) {
+                return;
+            }
+
+            var existingItems = [];
+            try {
+                var raw = localStorage.getItem(STORAGE_BPL_EXISTING);
+                if (raw) {
+                    existingItems = JSON.parse(raw);
+                }
+            } catch (e) {}
+
+            mappedItems = createBPLMappedItemList(mappedItems, existingItems);
+            for (var initIndex = 0; initIndex < mappedItems.length; initIndex++) {
+                if (!mappedItems[initIndex].status) mappedItems[initIndex].status = "Pending";
+            }
+            bplInitializeRetryMetadata(mappedItems);
+        } else {
+            if (getActiveSAModal()) {
+                progressContent.updateStatus("Close the open ClinSpark modal before retrying.");
+                progressContent.setStopped();
+                progressContent.setRetry(function() {
+                    return startBPLAddProcess(mappedItems, progressContent);
+                });
+                log("PLAP Builder: retry deferred because a ClinSpark modal is still open");
+                return;
+            }
+
+            BPL_CANCELLED = false;
+            for (var checkIndex = 0; checkIndex < mappedItems.length; checkIndex++) {
+                var checkItem = mappedItems[checkIndex];
+                if (checkItem.status !== "Failed" || !checkItem.saveAttempted) continue;
+                var wasCommitted = await bplWasSaveCommitted(checkItem);
+                if (wasCommitted === true) {
+                    progressContent.updateItem(checkIndex, "Success", "Found in the activity table after the prior save; not submitted again.");
+                } else if (wasCommitted === null) {
+                    progressContent.updateItem(checkIndex, "Needs Review", "A save was submitted, but the activity table could not confirm its result. This item will not be resubmitted automatically.");
+                } else {
+                    checkItem.saveAttempted = false;
+                    persistBPLMappedItems(mappedItems);
+                }
+            }
+
+            var retryIndices = bplGetRetryableItemIndices(mappedItems);
+            var reviewCount = mappedItems.filter(function(item) { return item.status === "Needs Review"; }).length;
+            if (retryIndices.length === 0) {
+                if (reviewCount > 0) {
+                    progressContent.updateStatus("No safe retry candidates remain. Review the flagged item(s) before continuing.");
+                    progressContent.setStopped();
+                    progressContent.setRetry(null);
+                } else {
+                    progressContent.updateStatus("No failed or pending items remain.");
+                    progressContent.setComplete();
+                    try {
+                        localStorage.removeItem(STORAGE_BPL_RUNNING);
+                        localStorage.removeItem(STORAGE_BPL_CURRENT_INDEX);
+                    } catch (e) {}
+                    if (!BPL_ARCHIVE_DEFERRED) await bplExecutePendingArchive();
+                }
+                return;
+            }
+
+            BPL_CANCELLED = false;
+            progressContent.setRunning("Retrying failed and pending items...");
+            log("PLAP Builder: retrying " + retryIndices.length + " failed/pending item(s); successful items will be skipped");
+        }
 
         log("PLAP Builder: Mapped items list:");
         for (var i = 0; i < mappedItems.length; i++) {
             log("  " + (i + 1) + ". " + mappedItems[i].label + " [" + mappedItems[i].status + "]");
         }
 
-        try {
-            localStorage.setItem(STORAGE_BPL_MAPPED_ITEMS, JSON.stringify(mappedItems));
-            localStorage.setItem(STORAGE_BPL_RUNNING, "1");
-            localStorage.setItem(STORAGE_BPL_CURRENT_INDEX, "0");
-        } catch (e) {}
+        if (!isRetry) {
+            persistBPLMappedItems(mappedItems);
+            try {
+                localStorage.setItem(STORAGE_BPL_RUNNING, "1");
+                localStorage.setItem(STORAGE_BPL_CURRENT_INDEX, "0");
+            } catch (e) {}
 
-        var progressContent = createBPLProgressPopup(mappedItems);
-        BPL_PROGRESS_POPUP_REF = createPopup({
-            title: "PLAP Builder - Adding Items",
-            content: progressContent.element,
-            width: "700px",
-            height: "auto",
-            maxHeight: "85%",
-            onClose: function() {
-                BPL_CANCELLED = true;
-                log("BPL: progress popup closed by user (X button)");
-                BPL_PROGRESS_POPUP_REF = null;
-            }
-        });
+            progressContent = createBPLProgressPopup(mappedItems);
+            BPL_PROGRESS_POPUP_REF = createPopup({
+                title: "PLAP Builder - Adding Items",
+                content: progressContent.element,
+                width: "700px",
+                height: "auto",
+                maxHeight: "85%",
+                onClose: function() {
+                    BPL_CANCELLED = true;
+                    log("BPL: progress popup closed by user (X button)");
+                    BPL_PROGRESS_POPUP_REF = null;
+                }
+            });
+        } else {
+            try {
+                localStorage.setItem(STORAGE_BPL_RUNNING, "1");
+                localStorage.setItem(STORAGE_BPL_CURRENT_INDEX, String(bplGetRetryableItemIndices(mappedItems)[0]));
+            } catch (e) {}
+        }
 
+        var failureReason = "";
         if (BPL_CANCELLED) {
             log("PLAP Builder: cancelled before processing");
             return;
@@ -12794,29 +13003,54 @@
                 log("PLAP Builder: skipping duplicate - " + item.label);
                 continue;
             }
+            if (item.status !== "Pending" && item.status !== "Failed") {
+                log("PLAP Builder: skipping already completed or review-required item - " + item.label + " [" + item.status + "]");
+                continue;
+            }
 
             item.status = "Processing";
-            progressContent.updateItem(idx, "Processing");
+            item.message = "";
+            progressContent.updateItem(idx, "Processing", "");
             progressContent.updateStatus("Adding item " + (idx + 1) + " of " + mappedItems.length);
             log("PLAP Builder: adding item " + (idx + 1) + " - " + item.label);
+            try {
+                localStorage.setItem(STORAGE_BPL_CURRENT_INDEX, String(idx));
+            } catch (e) {}
 
             try {
                 if (BPL_CANCELLED) {
                     break;
                 }
 
+                if (getActiveSAModal()) {
+                    log("PLAP Builder: an existing modal is still open; waiting before clicking Add");
+                    var priorModalClosed = await waitForSAModalClose(5000);
+                    if (!priorModalClosed) {
+                        failureReason = "an existing modal remained open";
+                        log("PLAP Builder: " + failureReason + "; stopping before the next Add click");
+                        item.status = "Failed";
+                        item.message = failureReason;
+                        progressContent.updateItem(idx, "Failed", failureReason);
+                        break;
+                    }
+                }
+
                 if (!clickAddSaButton()) {
                     log("PLAP Builder: failed to click Add button");
                     item.status = "Failed";
-                    progressContent.updateItem(idx, "Failed");
+                    failureReason = "Add button was unavailable or disabled";
+                    item.message = failureReason;
+                    progressContent.updateItem(idx, "Failed", failureReason);
                     break;
                 }
 
-                var modal = await waitForSAModal(10000);
+                var modal = await waitForBPLAddModal();
                 if (!modal) {
-                    log("PLAP Builder: modal did not appear");
+                    failureReason = "Add modal was not detected after the retry";
+                    log("PLAP Builder: " + failureReason + "; stopping without retrying the Add click");
                     item.status = "Failed";
-                    progressContent.updateItem(idx, "Failed");
+                    item.message = failureReason;
+                    progressContent.updateItem(idx, "Failed", failureReason);
                     break;
                 }
 
@@ -12973,12 +13207,16 @@
 
                 var saveBtn = document.getElementById("actionButton");
                 if (saveBtn) {
+                    item.saveAttempted = true;
+                    persistBPLMappedItems(mappedItems);
                     saveBtn.click();
                     log("PLAP Builder: Save button clicked");
                 } else {
                     log("PLAP Builder: Save button not found");
                     item.status = "Failed";
-                    progressContent.updateItem(idx, "Failed");
+                    failureReason = "Save button was not found in the Add modal";
+                    item.message = failureReason;
+                    progressContent.updateItem(idx, "Failed", failureReason);
                     break;
                 }
 
@@ -12986,7 +13224,9 @@
                 if (!closed) {
                     log("PLAP Builder: modal did not close");
                     item.status = "Failed";
-                    progressContent.updateItem(idx, "Failed");
+                    failureReason = "Add modal did not close after saving";
+                    item.message = failureReason;
+                    progressContent.updateItem(idx, "Failed", failureReason);
                     break;
                 }
 
@@ -12995,7 +13235,9 @@
                 }
 
                 item.status = "Success";
-                progressContent.updateItem(idx, "Success");
+                item.saveAttempted = false;
+                item.message = "";
+                progressContent.updateItem(idx, "Success", "");
                 log("PLAP Builder: item completed - " + item.label);
 
                 await sleep(2000);
@@ -13007,15 +13249,32 @@
             } catch (err) {
                 log("PLAP Builder: error adding item - " + String(err));
                 item.status = "Failed";
-                progressContent.updateItem(idx, "Failed");
+                failureReason = String(err && err.message ? err.message : err);
+                item.message = failureReason;
+                progressContent.updateItem(idx, "Failed", failureReason);
                 break;
             }
         }
 
         if (!BPL_CANCELLED) {
-            progressContent.updateStatus("Completed!");
-            progressContent.setComplete();
-            log("PLAP Builder: all items processed");
+            var retryableCount = bplGetRetryableItemIndices(mappedItems).length;
+            var needsReviewCount = mappedItems.filter(function(item) { return item.status === "Needs Review"; }).length;
+            var unresolvedCount = retryableCount + needsReviewCount;
+            if (unresolvedCount > 0) {
+                progressContent.updateStatus(retryableCount > 0
+                    ? "Stopped after failure. Retry will process failed and pending items only."
+                    : "Some save results need manual review; no items will be resubmitted automatically.");
+                progressContent.setStopped();
+                progressContent.setRetry(retryableCount > 0 ? function() {
+                    return startBPLAddProcess(mappedItems, progressContent);
+                } : null);
+                log("PLAP Builder: batch stopped with " + retryableCount + " retryable and " + needsReviewCount + " review-required item(s)" +
+                    (failureReason ? " after " + failureReason : ""));
+            } else {
+                progressContent.updateStatus("Completed!");
+                progressContent.setComplete();
+                log("PLAP Builder: all items processed");
+            }
         }
 
         if (BPL_CANCELLED) {
@@ -13027,7 +13286,10 @@
             localStorage.removeItem(STORAGE_BPL_RUNNING);
             localStorage.removeItem(STORAGE_BPL_CURRENT_INDEX);
         } catch (e) {}
-        if (!BPL_CANCELLED) await bplExecutePendingArchive();
+        if (!BPL_CANCELLED && bplGetRetryableItemIndices(mappedItems).length === 0 &&
+            !mappedItems.some(function(item) { return item.status === "Needs Review"; })) {
+            await bplExecutePendingArchive();
+        }
     }
 
     async function runBuildProcedureLog() {
@@ -13090,6 +13352,21 @@
             return;
         }
 
+        if (getActiveSAModal()) {
+            var initialModalClosed = await waitForSAModalClose(5000);
+            if (!initialModalClosed) {
+                collecting.close();
+                log("BPL: an existing modal remained open; Add was not clicked");
+                createPopup({
+                    title: "PLAP Builder",
+                    content: '<div style="text-align:center;padding:20px;"><p style="color:#f66;">An existing modal is still open. Close it before starting PLAP Builder.</p></div>',
+                    width: "400px",
+                    height: "auto"
+                });
+                return;
+            }
+        }
+
         if (!clickAddSaButton()) {
             collecting.close();
             createPopup({
@@ -13102,16 +13379,16 @@
             return;
         }
 
-        var modal = await waitForSAModal(10000);
+        var modal = await waitForBPLAddModal();
         if (!modal) {
             collecting.close();
             createPopup({
                 title: "PLAP Builder",
-                content: '<div style="text-align:center;padding:20px;"><p style="color:#f66;">Modal did not appear within timeout.</p></div>',
+                content: '<div style="text-align:center;padding:20px;"><p style="color:#f66;">The Add modal could not be detected after a second check. No Add click will be repeated; close any open modal and retry.</p></div>',
                 width: "350px",
                 height: "auto"
             });
-            log("BPL: modal did not appear");
+            log("BPL: Add modal not detected after retry; stopping before selection");
             return;
         }
 
@@ -21770,6 +22047,13 @@
         return String(text || "").trim().toLowerCase() === "yes";
     }
 
+    function editFormsParseLockState(text) {
+        var normalized = String(text || "").trim().toLowerCase();
+        if (normalized === "yes") return true;
+        if (normalized === "no") return false;
+        return null;
+    }
+
     function editFormsParseUsage(cell) {
         var result = {
             commonForm: false,
@@ -21817,6 +22101,7 @@
     function editFormsScanTable() {
         var rows = document.querySelectorAll("#listTable tbody tr");
         var forms = [];
+        var seenIds = {};
         for (var i = 0; i < rows.length; i++) {
             var row = rows[i];
             if (row.id === "listTableNoRecordId" || row.style.display === "none") {
@@ -21832,10 +22117,23 @@
             }
             var href = link.getAttribute("href") || "";
             var idMatch = href.match(/\/show\/form\/(\d+)/);
+            var formUrl;
+            try {
+                formUrl = new URL(href, location.origin);
+            } catch (urlErr) {
+                continue;
+            }
+            var pathIdMatch = formUrl.pathname.match(/\/studylibrary\/show\/form\/(\d+)\/?$/);
+            var lockState = editFormsParseLockState(cells[1].textContent);
+            if (formUrl.origin !== location.origin || !idMatch || !pathIdMatch ||
+                idMatch[1] !== pathIdMatch[1] || lockState === null || seenIds[idMatch[1]]) {
+                continue;
+            }
+            seenIds[idMatch[1]] = true;
             var usage = editFormsParseUsage(cells[3]);
             forms.push({
-                id: idMatch ? idMatch[1] : "",
-                link: new URL(href, location.origin).href,
+                id: idMatch[1],
+                link: formUrl.href,
                 original: {
                     name: (link.textContent || "").trim().replace(/\s+/g, " "),
                     description: (cells[2].textContent || "").trim().replace(/\s+/g, " "),
@@ -21844,7 +22142,7 @@
                     disallowUnscheduled: usage.disallowUnscheduled,
                     icfRequirement: (cells[5].textContent || "").trim().replace(/\s+/g, " "),
                     barcodeVerify: editFormsNormalizeBoolText(cells[4].textContent),
-                    locked: editFormsNormalizeBoolText(cells[1].textContent)
+                    locked: lockState
                 },
                 current: null,
                 selected: false,
@@ -22326,6 +22624,69 @@
             el.style.cssText = "width:16px;height:16px;accent-color:#5b43c7;";
             return el;
         }
+        function stageLockToggle(form) {
+            if (!form || !form.current || typeof form.current.locked !== "boolean") return;
+            form.current.locked = !form.current.locked;
+            if (editFormsHasChanges(form)) {
+                form.selected = true;
+            }
+            renderList();
+            if (forms[activeIndex] === form) {
+                renderConfig();
+            }
+            updateCount();
+        }
+        function createLockStateButton(form) {
+            var locked = form.current.locked;
+            var button = document.createElement("button");
+            button.type = "button";
+            button.setAttribute("aria-label", locked ? "Locked. Double-click to unlock this form." : "Unlocked. Double-click to lock this form.");
+            button.title = locked ? "Locked - double-click to unlock" : "Unlocked - double-click to lock";
+            button.style.cssText = "display:flex;align-items:center;justify-content:center;width:28px;height:28px;padding:3px;border:1px solid transparent;border-radius:4px;background:transparent;color:" + (locked ? "#ff5b5b" : "#46d98c") + ";cursor:pointer;";
+            var svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+            svg.setAttribute("viewBox", "0 0 24 24");
+            svg.setAttribute("width", "20");
+            svg.setAttribute("height", "20");
+            svg.setAttribute("fill", "none");
+            svg.setAttribute("stroke", "currentColor");
+            svg.setAttribute("stroke-width", "2");
+            svg.setAttribute("stroke-linecap", "round");
+            svg.setAttribute("stroke-linejoin", "round");
+            svg.setAttribute("aria-hidden", "true");
+            var shackle = document.createElementNS("http://www.w3.org/2000/svg", "path");
+            shackle.setAttribute("d", locked ? "M7 10V7a5 5 0 0 1 10 0v3" : "M7 10V7a5 5 0 0 1 9.5-2");
+            var bodyShape = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+            bodyShape.setAttribute("x", "4");
+            bodyShape.setAttribute("y", "10");
+            bodyShape.setAttribute("width", "16");
+            bodyShape.setAttribute("height", "11");
+            bodyShape.setAttribute("rx", "2");
+            var keyhole = document.createElementNS("http://www.w3.org/2000/svg", "circle");
+            keyhole.setAttribute("cx", "12");
+            keyhole.setAttribute("cy", "15");
+            keyhole.setAttribute("r", "1");
+            svg.appendChild(shackle);
+            svg.appendChild(bodyShape);
+            svg.appendChild(keyhole);
+            button.appendChild(svg);
+            button.addEventListener("mousedown", function(e) { e.stopPropagation(); });
+            button.addEventListener("click", function(e) {
+                e.preventDefault();
+                e.stopPropagation();
+            });
+            button.addEventListener("dblclick", function(e) {
+                e.preventDefault();
+                e.stopPropagation();
+                stageLockToggle(form);
+            });
+            button.addEventListener("keydown", function(e) {
+                if (e.key !== "Enter" && e.key !== " ") return;
+                e.preventDefault();
+                e.stopPropagation();
+                stageLockToggle(form);
+            });
+            return button;
+        }
 
         function updateCount() {
             var selected = editFormsSelectedChangedForms(forms);
@@ -22348,7 +22709,7 @@
                     var form = forms[idx];
                     var changed = editFormsHasChanges(form);
                     var row = document.createElement("div");
-                    row.style.cssText = "display:grid;grid-template-columns:22px minmax(0,1fr) auto;gap:8px;align-items:center;padding:7px 8px;margin-bottom:4px;border-radius:5px;border:1px solid " + (idx === activeIndex ? "#5b43c7" : "#333") + ";background:" + (changed ? "#22331f" : "#202020") + ";cursor:pointer;";
+                    row.style.cssText = "display:grid;grid-template-columns:22px minmax(0,1fr) auto 30px;gap:8px;align-items:center;padding:7px 8px;margin-bottom:4px;border-radius:5px;border:1px solid " + (idx === activeIndex ? "#5b43c7" : "#333") + ";background:" + (changed ? "#22331f" : "#202020") + ";cursor:pointer;";
                     var cb = document.createElement("input");
                     cb.type = "checkbox";
                     cb.checked = !!form.selected;
@@ -22374,9 +22735,11 @@
                     var badge = document.createElement("span");
                     badge.textContent = changed ? "Changed" : "";
                     badge.style.cssText = "font-size:10px;color:#6ee7a8;font-weight:700;";
+                    var lockButton = createLockStateButton(form);
                     row.appendChild(cb);
                     row.appendChild(mid);
                     row.appendChild(badge);
+                    row.appendChild(lockButton);
                     row.addEventListener("click", function() {
                         activeIndex = idx;
                         renderList();
@@ -22561,6 +22924,39 @@
         return modal;
     }
 
+    async function editFormsOpenLockActionLink(formId) {
+        function findExactLink() {
+            var links = document.querySelectorAll("a[href]");
+            for (var i = 0; i < links.length; i++) {
+                var url;
+                try {
+                    url = new URL(links[i].getAttribute("href") || "", location.origin);
+                } catch (e) {
+                    continue;
+                }
+                var match = url.pathname.match(/\/studylibrary\/locking\/form\/(\d+)\/?$/);
+                if (url.origin === location.origin && match && match[1] === String(formId)) {
+                    return links[i];
+                }
+            }
+            return null;
+        }
+        var link = findExactLink();
+        if (!link) {
+            var toggle = document.querySelector("button.dropdown-toggle");
+            if (toggle) {
+                toggle.click();
+                await sleep(300);
+            }
+            link = findExactLink();
+        }
+        if (!link) throw new Error("Lock/Unlock link for form " + formId + " not found");
+        link.click();
+        var modal = await waitForSAModal(15000);
+        if (!modal) throw new Error("Lock/Unlock modal did not open");
+        return modal;
+    }
+
     async function editFormsApplyEditModal(item, reason) {
         var id = item.id;
         var modal = await editFormsOpenActionLink("a[href*='/secure/crfdesign/studylibrary/update/form/" + id + "'], a[href*='/studylibrary/update/form/" + id + "']", "Edit");
@@ -22593,7 +22989,7 @@
     async function editFormsApplyLockModal(item) {
         var id = item.id;
         var action = item.current.locked ? "Locking form" : "Unlocking form";
-        var modal = await editFormsOpenActionLink("a[href*='/secure/crfdesign/studylibrary/locking/form/" + id + "'], a[href*='/studylibrary/locking/form/" + id + "']", "Lock/Unlock");
+        var modal = await editFormsOpenLockActionLink(id);
         editFormsSetInputValue(modal.querySelector("#reasonForChange"), action);
         var save = modal.querySelector("#actionButton");
         if (!save) throw new Error("Lock/Unlock Save button not found");
@@ -23299,6 +23695,11 @@
                 }
 
                 var parentRow = icon.closest(BARCODE_SELECTORS.itemRow);
+                var rowIdMatch = parentRow ? String(parentRow.id || "").match(/itemDataCollectRow_(\d+)/) : null;
+                var barcodeItemIdMatch = String(barcode).match(/^X(\d+)-/i);
+                var itemDataId = rowIdMatch
+                    ? rowIdMatch[1]
+                    : (barcodeItemIdMatch ? barcodeItemIdMatch[1] : "");
                 if (parentRow) {
                     var rowDisplay = parentRow.style.display;
                     if (rowDisplay === "none") {
@@ -23335,13 +23736,16 @@
 
                 result.push({
                     el: icon,
+                    itemRow: parentRow,
+                    itemRowId: parentRow && parentRow.id ? parentRow.id : "",
+                    itemDataId: itemDataId,
                     barcode: barcode,
                     label: label,
                     itemName: itemName,
                     statusKey: statusKey
                 });
 
-                log("[PullLabBarcode] collectBarcodeIcons: added icon " + String(result.length) + " barcode='" + barcode + "' itemName='" + itemName + "'");
+                log("[PullLabBarcode] collectBarcodeIcons: added icon " + String(result.length) + " barcode='" + barcode + "' itemDataId='" + itemDataId + "' itemName='" + itemName + "'");
 
                 if (PULL_LAB_BARCODE_LEFT_LIST_EL) {
                     var leftRow = document.createElement("div");
@@ -23652,6 +24056,288 @@
         return false;
     }
 
+    function resolvePullLabBarcodeItemRow(iconObj, currentIcon) {
+        if (!iconObj) {
+            return null;
+        }
+
+        var itemRowId = String(iconObj.itemRowId || "").trim();
+        if (itemRowId) {
+            var rowById = document.getElementById(itemRowId);
+            if (rowById && rowById.tagName && String(rowById.tagName).toLowerCase() === "tr") {
+                return rowById;
+            }
+        }
+
+        if (iconObj.itemRow && document.body.contains(iconObj.itemRow)) {
+            return iconObj.itemRow;
+        }
+
+        var barcode = String(iconObj.barcode || "");
+        if (barcode) {
+            var icons = document.querySelectorAll(BARCODE_SELECTORS.barcodeIcon);
+            var matchingRow = null;
+            var matchingRows = [];
+            var i = 0;
+            while (i < icons.length) {
+                if (extractBarcodeValue(icons[i]) === barcode) {
+                    var candidateRow = icons[i].closest(BARCODE_SELECTORS.itemRow);
+                    if (candidateRow && matchingRows.indexOf(candidateRow) === -1) {
+                        matchingRows.push(candidateRow);
+                        matchingRow = candidateRow;
+                    }
+                }
+                i = i + 1;
+            }
+            if (matchingRows.length === 1) {
+                return matchingRow;
+            }
+            if (matchingRows.length > 1) {
+                log("[PullLabBarcode] Audit field lookup skipped: barcode matches multiple item rows");
+                return null;
+            }
+        }
+
+        var icon = currentIcon || iconObj.el;
+        if (icon && document.body.contains(icon)) {
+            return icon.closest(BARCODE_SELECTORS.itemRow);
+        }
+        return null;
+    }
+
+    async function fillPullLabBarcodeAuditAfterVerification(iconObj) {
+        log("[PullLabBarcode] checking Audit field after barcode verification");
+        var row = resolvePullLabBarcodeItemRow(iconObj, iconObj && iconObj.el);
+        var itemDataId = String(iconObj && iconObj.itemDataId || "").trim();
+        var auditInput = null;
+        // ClinSpark may render Audit in a sibling collectMeta table, so prefer its exact item ID.
+        if (itemDataId && /^[A-Za-z0-9_-]+$/.test(itemDataId)) {
+            var exactAuditInput = document.getElementById("itemData_" + itemDataId + "_auditRecord");
+            if (
+                exactAuditInput &&
+                exactAuditInput.classList &&
+                exactAuditInput.classList.contains("auditReasonForChange")
+            ) {
+                auditInput = exactAuditInput;
+            }
+        }
+        if (!auditInput && row) {
+            auditInput = row.querySelector(
+                "input.auditReasonForChange.collectInput, select.auditReasonForChange.collectInput, input.auditReasonForChange, select.auditReasonForChange"
+            );
+        }
+        if (!auditInput) {
+            if (!row) {
+                log("[PullLabBarcode] Audit field not checked: item row and item ID could not be identified");
+                return { status: "failed", reason: "item row unavailable" };
+            }
+            log("[PullLabBarcode] no Audit field found on barcode item");
+            return { status: "absent" };
+        }
+
+        if (String(auditInput.value || "").trim()) {
+            log("[PullLabBarcode] existing Audit value found; preserving it");
+            return { status: "preserved" };
+        }
+
+        var enableAttempts = 0;
+        while ((auditInput.disabled || auditInput.readOnly) && enableAttempts < 10) {
+            if (PULL_LAB_BARCODE_STOPPED) {
+                return { status: "failed", reason: "Stopped before Audit could be set" };
+            }
+            await sleep(200);
+            enableAttempts = enableAttempts + 1;
+            row = resolvePullLabBarcodeItemRow(iconObj, iconObj && iconObj.el);
+            var refreshedAuditInput = null;
+            if (itemDataId && /^[A-Za-z0-9_-]+$/.test(itemDataId)) {
+                var refreshedById = document.getElementById("itemData_" + itemDataId + "_auditRecord");
+                if (
+                    refreshedById &&
+                    refreshedById.classList &&
+                    refreshedById.classList.contains("auditReasonForChange")
+                ) {
+                    refreshedAuditInput = refreshedById;
+                }
+            }
+            if (!refreshedAuditInput && row) {
+                refreshedAuditInput = row.querySelector(
+                    "input.auditReasonForChange.collectInput, select.auditReasonForChange.collectInput, input.auditReasonForChange, select.auditReasonForChange"
+                );
+            }
+            if (refreshedAuditInput) {
+                auditInput = refreshedAuditInput;
+            }
+        }
+
+        var auditContainer = null;
+        if (auditInput.id) {
+            var select2ById = document.getElementById("s2id_" + auditInput.id);
+            if (select2ById && select2ById.classList && select2ById.classList.contains("select2-container")) {
+                auditContainer = select2ById;
+            }
+        }
+        if (!auditContainer && auditInput.parentElement) {
+            auditContainer = auditInput.parentElement.querySelector("div.select2-container.auditReasonForChange");
+        }
+        if (!auditContainer && row) {
+            auditContainer = row.querySelector("div.select2-container.auditReasonForChange");
+        }
+        var chosenSpan = auditContainer ? auditContainer.querySelector("span.select2-chosen, .select2-selection__rendered") : null;
+        var choiceAnchor = auditContainer ? auditContainer.querySelector("a.select2-choice, .select2-selection") : null;
+        var hasSelect2Placeholder = !!(
+            chosenSpan &&
+            chosenSpan.classList &&
+            chosenSpan.classList.contains("select2-selection__placeholder")
+        );
+        var hasVisibleSelection = !!(
+            chosenSpan &&
+            String(chosenSpan.textContent || "").trim() &&
+            (!choiceAnchor || !choiceAnchor.classList.contains("select2-default")) &&
+            !hasSelect2Placeholder
+        );
+        var originalValue = String(auditInput.value == null ? "" : auditInput.value);
+        if (originalValue.trim() || hasVisibleSelection) {
+            log("[PullLabBarcode] existing Audit value found; preserving it");
+            return { status: "preserved" };
+        }
+        if (auditInput.disabled || auditInput.readOnly) {
+            log("[PullLabBarcode] Audit field remained disabled after barcode verification");
+            return { status: "failed", reason: "Audit field remained disabled after barcode verification" };
+        }
+
+        var stage = {
+            status: "failed",
+            reason: "Audit value could not be verified",
+            changed: false,
+            row: row,
+            input: auditInput,
+            container: auditContainer,
+            originalValue: originalValue,
+            setValue: "Data clarification",
+            chosenText: chosenSpan ? String(chosenSpan.textContent || "") : null,
+            hadSelect2Default: choiceAnchor ? choiceAnchor.classList.contains("select2-default") : null,
+            hadSelect2Placeholder: chosenSpan && chosenSpan.classList
+                ? chosenSpan.classList.contains("select2-selection__placeholder")
+                : null
+        };
+        var auditSet = false;
+
+        if (window.jQuery && window.jQuery.fn && window.jQuery.fn.select2) {
+            try {
+                var jqAudit = window.jQuery(auditInput);
+                if (jqAudit.length > 0) {
+                    jqAudit.select2("val", stage.setValue);
+                    jqAudit.trigger("change");
+                    auditSet = String(auditInput.value || "").trim() === stage.setValue;
+                }
+            } catch (jqErr) {
+                log("[PullLabBarcode] Audit select2 update failed; trying direct value assignment: " + String(jqErr));
+            }
+        }
+
+        if (!auditSet) {
+            try {
+                auditInput.value = stage.setValue;
+                if (String(auditInput.value || "").trim() === stage.setValue) {
+                    if (chosenSpan) {
+                        chosenSpan.textContent = stage.setValue;
+                    }
+                    if (choiceAnchor) {
+                        choiceAnchor.classList.remove("select2-default");
+                    }
+                    if (chosenSpan && chosenSpan.classList) {
+                        chosenSpan.classList.remove("select2-selection__placeholder");
+                    }
+                    try {
+                        auditInput.dispatchEvent(new Event("input", { bubbles: true }));
+                        auditInput.dispatchEvent(new Event("change", { bubbles: true }));
+                    } catch (eventErr) {
+                        log("[PullLabBarcode] Audit value set but change notification failed: " + String(eventErr));
+                    }
+                }
+                auditSet = String(auditInput.value || "").trim() === stage.setValue;
+            } catch (directErr) {
+                log("[PullLabBarcode] direct Audit update failed: " + String(directErr));
+                auditSet = String(auditInput.value || "").trim() === stage.setValue;
+            }
+        }
+
+        if (!auditSet) {
+            log("[PullLabBarcode] Audit field was present but could not be populated");
+            return stage;
+        }
+
+        stage.status = "set";
+        stage.reason = "";
+        stage.changed = true;
+        log("[PullLabBarcode] Audit field set to Data clarification");
+        return stage;
+    }
+
+    function rollbackPullLabBarcodeAudit(stage) {
+        if (!stage || !stage.changed || !stage.input || !document.body.contains(stage.input)) {
+            return;
+        }
+        if (String(stage.input.value || "").trim() !== stage.setValue) {
+            log("[PullLabBarcode] Audit rollback skipped because the field changed after staging");
+            return;
+        }
+
+        try {
+            if (window.jQuery && window.jQuery.fn && window.jQuery.fn.select2) {
+                var jqAudit = window.jQuery(stage.input);
+                if (jqAudit.length > 0) {
+                    jqAudit.select2("val", stage.originalValue);
+                    jqAudit.trigger("change");
+                }
+            }
+        } catch (jqErr) {
+            log("[PullLabBarcode] Audit select2 rollback failed: " + String(jqErr));
+        }
+
+        try {
+            stage.input.value = stage.originalValue;
+            stage.input.dispatchEvent(new Event("input", { bubbles: true }));
+            stage.input.dispatchEvent(new Event("change", { bubbles: true }));
+        } catch (restoreErr) {
+            log("[PullLabBarcode] Audit input rollback failed: " + String(restoreErr));
+        }
+        var auditContainer = stage.container && document.body.contains(stage.container) ? stage.container : null;
+        if (!auditContainer && stage.input.id) {
+            var select2ById = document.getElementById("s2id_" + stage.input.id);
+            if (select2ById && select2ById.classList && select2ById.classList.contains("select2-container")) {
+                auditContainer = select2ById;
+            }
+        }
+        if (!auditContainer && stage.input.parentElement) {
+            auditContainer = stage.input.parentElement.querySelector("div.select2-container.auditReasonForChange");
+        }
+        if (!auditContainer && stage.row) {
+            auditContainer = stage.row.querySelector("div.select2-container.auditReasonForChange");
+        }
+        var chosenSpan = auditContainer ? auditContainer.querySelector("span.select2-chosen, .select2-selection__rendered") : null;
+        var choiceAnchor = auditContainer ? auditContainer.querySelector("a.select2-choice, .select2-selection") : null;
+        if (chosenSpan && stage.chosenText !== null) {
+            chosenSpan.textContent = stage.chosenText;
+        }
+        if (choiceAnchor && stage.hadSelect2Default !== null) {
+            if (stage.hadSelect2Default) {
+                choiceAnchor.classList.add("select2-default");
+            } else {
+                choiceAnchor.classList.remove("select2-default");
+            }
+        }
+        if (chosenSpan && chosenSpan.classList && stage.hadSelect2Placeholder !== null) {
+            if (stage.hadSelect2Placeholder) {
+                chosenSpan.classList.add("select2-selection__placeholder");
+            } else {
+                chosenSpan.classList.remove("select2-selection__placeholder");
+            }
+        }
+        stage.changed = false;
+        log("[PullLabBarcode] staged Audit value rolled back after barcode failure");
+    }
+
     async function processIconsSequentially(iconList) {
         log("[PullLabBarcode] processIconsSequentially: starting with " + String(iconList.length) + " icons");
 
@@ -23781,7 +24467,15 @@
 
                 if (verified) {
                     log("[PullLabBarcode] processIconsSequentially: verified barcode='" + iconObj.barcode + "'");
-                    updateBarcodeRightPanelStatus(iconObj.statusKey, BARCODE_LABELS.statusVerified);
+                    var auditResult = await fillPullLabBarcodeAuditAfterVerification(iconObj);
+                    var auditWarning = auditResult && auditResult.status === "failed"
+                        ? (auditResult.reason || "Audit field could not be populated")
+                        : null;
+                    updateBarcodeRightPanelStatus(
+                        iconObj.statusKey,
+                        BARCODE_LABELS.statusVerified,
+                        auditWarning
+                    );
                     BARCODE_COUNTERS.verified = BARCODE_COUNTERS.verified + 1;
                 } else {
                     log("[PullLabBarcode] processIconsSequentially: verification failed for barcode='" + iconObj.barcode + "'");
@@ -25085,13 +25779,152 @@
         return !!HIDDEN_FEATURE_BUTTON_IDS[id];
     }
 
+    async function codeListCopyText(text) {
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+            try {
+                await navigator.clipboard.writeText(text);
+                return true;
+            } catch (e) {}
+        }
+        var fallback = document.createElement("textarea");
+        fallback.value = text;
+        fallback.setAttribute("readonly", "readonly");
+        fallback.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+        document.body.appendChild(fallback);
+        fallback.focus();
+        fallback.select();
+        fallback.setSelectionRange(0, fallback.value.length);
+        var copied = false;
+        try { copied = document.execCommand("copy"); } catch (e2) {}
+        fallback.remove();
+        if (!copied) throw new Error("Clipboard access was denied.");
+        return true;
+    }
+
+    function runCodeListFormatter() {
+        var container = document.createElement("div");
+        container.style.cssText = "display:flex;flex-direction:column;gap:10px;height:min(70vh,620px);min-height:300px;box-sizing:border-box;";
+
+        var intro = document.createElement("div");
+        intro.textContent = "Paste one value per line. Update formats each value as value=value.";
+        intro.style.cssText = "color:#aaa;font-size:12px;line-height:1.45;";
+
+        var panes = document.createElement("div");
+        panes.style.cssText = "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;flex:1;min-height:0;";
+        if (window.innerWidth < 680) {
+            panes.style.gridTemplateColumns = "minmax(0,1fr)";
+            panes.style.gridTemplateRows = "1fr 1fr";
+            panes.style.overflowY = "auto";
+        }
+
+        function makePane(title) {
+            var pane = document.createElement("section");
+            pane.style.cssText = "display:flex;flex-direction:column;min-width:0;min-height:0;padding:10px;border:1px solid #444;border-radius:6px;background:#1a1a1a;";
+            var heading = document.createElement("div");
+            heading.textContent = title;
+            heading.style.cssText = "margin-bottom:8px;color:#eee;font-size:13px;font-weight:700;";
+            pane.appendChild(heading);
+            return pane;
+        }
+
+        function makeTextArea(readOnly, placeholder) {
+            var area = document.createElement("textarea");
+            area.readOnly = !!readOnly;
+            area.placeholder = placeholder;
+            area.spellcheck = false;
+            area.style.cssText = "box-sizing:border-box;flex:1;width:100%;min-height:0;resize:none;padding:10px;border:1px solid #444;border-radius:4px;background:#111;color:#eee;font:13px/1.5 Consolas,Monaco,monospace;";
+            return area;
+        }
+
+        var inputPane = makePane("Input");
+        var input = makeTextArea(false, "One value per line");
+        var inputActions = document.createElement("div");
+        inputActions.style.cssText = "display:flex;align-items:center;gap:10px;margin-top:9px;";
+        var updateButton = document.createElement("button");
+        updateButton.type = "button";
+        updateButton.textContent = "Update";
+        updateButton.style.cssText = "padding:7px 16px;border:0;border-radius:4px;background:#168a72;color:#fff;font-weight:600;cursor:pointer;";
+        var updateStatus = document.createElement("span");
+        updateStatus.style.cssText = "color:#aaa;font-size:12px;";
+        inputActions.appendChild(updateButton);
+        inputActions.appendChild(updateStatus);
+        inputPane.appendChild(input);
+        inputPane.appendChild(inputActions);
+
+        var outputPane = document.createElement("section");
+        outputPane.style.cssText = "display:flex;flex-direction:column;min-width:0;min-height:0;padding:10px;border:1px solid #444;border-radius:6px;background:#000;";
+        outputPane.style.setProperty("background-color", "#000", "important");
+        var outputHeader = document.createElement("div");
+        outputHeader.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;";
+        var outputTitle = document.createElement("div");
+        outputTitle.textContent = "Formatted result";
+        outputTitle.style.cssText = "color:#eee;font-size:13px;font-weight:700;";
+        var copyButton = document.createElement("button");
+        copyButton.type = "button";
+        copyButton.textContent = "Copy";
+        copyButton.disabled = true;
+        copyButton.style.cssText = "padding:6px 13px;border:0;border-radius:4px;background:#1a7abf;color:#fff;font-weight:600;cursor:pointer;";
+        outputHeader.appendChild(outputTitle);
+        outputHeader.appendChild(copyButton);
+        var output = makeTextArea(true, "Formatted values will appear here.");
+        output.style.setProperty("background-color", "#000", "important");
+        output.style.setProperty("color", "#eee", "important");
+        output.style.setProperty("color-scheme", "dark", "important");
+        var copyStatus = document.createElement("div");
+        copyStatus.setAttribute("aria-live", "polite");
+        copyStatus.style.cssText = "min-height:18px;margin-top:7px;color:#aaa;font-size:12px;";
+        outputPane.appendChild(outputHeader);
+        outputPane.appendChild(output);
+        outputPane.appendChild(copyStatus);
+        panes.appendChild(inputPane);
+        panes.appendChild(outputPane);
+        container.appendChild(intro);
+        container.appendChild(panes);
+
+        updateButton.addEventListener("click", function() {
+            var values = input.value.split(/\r\n?|\n/).map(function(line) { return line.trim(); }).filter(Boolean);
+            output.value = values.map(function(value) { return value + "=" + value; }).join("\n");
+            copyButton.disabled = values.length === 0;
+            copyButton.style.opacity = values.length ? "1" : "0.55";
+            updateStatus.textContent = values.length ? "Formatted " + values.length + " line(s)." : "Enter at least one value.";
+            copyStatus.textContent = "";
+        });
+
+        copyButton.addEventListener("click", async function() {
+            if (!output.value) return;
+            copyButton.disabled = true;
+            copyStatus.textContent = "Copying...";
+            try {
+                await codeListCopyText(output.value);
+                copyStatus.textContent = "Copied to clipboard.";
+            } catch (error) {
+                copyStatus.textContent = error.message || "Could not copy to clipboard.";
+            } finally {
+                copyButton.disabled = false;
+            }
+        });
+
+        createPopup({
+            title: "Code List Formatter",
+            description: "Turn each pasted line into a value=value mapping row.",
+            content: container,
+            width: "min(1000px, 94vw)",
+            height: "min(760px, 88vh)",
+            maxWidth: "96vw",
+            maxHeight: "92vh"
+        });
+    }
+
     var PANEL_BUTTON_DEFS = [
         { id: "Pull Barcode", label: "Pull Barcode" },
         { id: "Pull Lab Barcode", label: "Pull Lab Barcode" },
         { id: "Lab Panels Builder", label: "Lab Panels Builder" },
         { id: "PLAP Builder", label: "PLAP Builder" },
+        { id: "Segment Builder", label: "Segment Builder" },
         { id: "Activity Plan Removal", label: "Activity Plan Removal" },
         { id: "Import From Library", label: "Import From Library"},
+        // Keep the stable id so saved button and menu preferences survive the rename.
+        { id: "Mapping List Formatter", label: "Code List Formatter" },
         { id: "Archive/Update Forms", label: "Archive/Update Forms" },
         { id: "Edit Forms", label: "Edit Forms" },
         { id: "Copy Activity Forms", label: "Copy Activity Forms" },
@@ -25163,9 +25996,9 @@
     var PANEL_MENU_GROUPS = [
         { id: "studySetup", label: "Study Setup", items: ["Run Study Setup", "Add New Subject"] },
         { id: "barcodes", label: "Barcodes", items: ["Run ICF Consent", "Pull Barcode", "Pull Lab Barcode"] },
-        { id: "activityPlan", label: "Activity Plan", items: ["PLAP Builder", "Activity Plan Removal", "Archive/Update Forms", "Copy Activity Forms", "Copy A-Plan", "Set Visibility Condition"] },
+        { id: "activityPlan", label: "Activity Plan", items: ["PLAP Builder", "Segment Builder", "Activity Plan Removal", "Archive/Update Forms", "Copy Activity Forms", "Copy A-Plan", "Set Visibility Condition"] },
         { id: "eligibility", label: "Eligibility", items: ["Import I/E", "Copy Mapping", "Clear Mapping"] },
-        { id: "library", label: "Library", items: ["Import from Library", "Import From Library", "Edit Study Events List", "Edit Item Reference", "Edit Forms"] },
+        { id: "library", label: "Library", items: ["Import from Library", "Import From Library", "Mapping List Formatter", "Edit Study Events List", "Edit Item Reference", "Edit Forms"] },
         { id: "labPanel", label: "Lab Panel", items: ["Lab Panels Builder"] },
         { id: "testerCoder", label: "Tester/Coder", items: ["Run Form", "Collect All", "Search Methods", "Formal Expression Editor", "Item Method Forms", "Parse Study Event", "Parse Forms"] },
         { id: "misc", label: "Misc.", items: ["Form Preview", "Download DTS Report", "Find Form & Events", "Parse Deviation", "Auto-Resaver", "Subject Eligibility", "Cohort Eligibility", "Print Barcodes", "Hide Logs", "Clear Logs", "Pause"] }
@@ -25929,6 +26762,7 @@
         "Pull Barcode": "Reads the subject barcode from the current collection context and fills the required barcode field automatically.",
         "Pull Lab Barcode": "Scans the barcode icons on the current data collection page and fills each available lab barcode field one by one.",
         "PLAP Builder": "Builds procedure log activity plan rows in a full-screen, drag-and-drop workspace. Supports editing existing forms, Existing-visibility filtering, auto-population, reference activities, time offsets, example-time recalculation, and Apply Time Calculation.",
+        "Segment Builder": "Creates, edits, archives, and removes activity plan segments with a resizable full-screen editor and progress tracking.",
         "Activity Plan Removal": "Selects scheduled activity forms to remove from an Activity Plan. Filtered Select All only affects visible rows, archived rows are marked and cannot be selected, and forms that cannot be deleted can be archived instead with a reason for change.",
         "Archive/Update Forms": "Batch archives or renames forms in the study library, across multiple studies if needed. Useful when replacing forms, standardizing names, or retiring old versions.",
         "Copy Activity Forms": "Copies scheduled activity forms from one study or Activity Plan context to another, preserving structure and settings where possible.",
@@ -25939,6 +26773,7 @@
         "Clear Mapping": "Scans the eligibility mappings on the page, lists them for selection (with Select All / Deselect All), and removes only the mappings you confirm.",
         "Import from Library": "Imports forms from another study library. Supports cached scans, duplicate import copies of the same source form, per-copy form names, item group and item renames, item inclusion settings, lock-on-save, confirmation warnings, progress tracking, and cancel/resume cleanup.",
         "Import From Library": "Imports forms from another study library. Supports cached scans, duplicate import copies of the same source form, per-copy form names, item group and item renames, item inclusion settings, lock-on-save, confirmation warnings, progress tracking, and cancel/resume cleanup.",
+        "Mapping List Formatter": "Code List Formatter turns each pasted line into a value=value row and copies the result.",
         "Edit Study Events List": "Manages the study event list in the library: add events, rename existing ones, reorder entries, and save all changes in one batch.",
         "Edit Item Reference": "On an Item Group page, collects the item references and opens an editor so their names and referenced values can be corrected in one place.",
         "Edit Forms": "Batch edits form-library configuration: form name, description, usage flags, barcode verification, ICF requirement, lock state, and form usage. Includes full-screen mode, resizable panels, reset controls, and safe edit/lock sequencing.",
@@ -25964,7 +26799,7 @@
     };
 
     // Labels the buttons showed before the menu redesign, where they differ from the feature id.
-    var PANEL_MENU_PREVIOUS_LABELS = { "Run ICF Consent": "Run ICF Barcode", "Formal Expression Editor": "Method Editor" };
+    var PANEL_MENU_PREVIOUS_LABELS = { "Run ICF Consent": "Run ICF Barcode", "Formal Expression Editor": "Method Editor", "Mapping List Formatter": "Mapping List Formatter" };
 
     function openHelpPopup() {
         if (HELP_MODAL_OPEN) return null;
@@ -34722,9 +35557,65 @@
             log("SA Builder: addSaButton not found for click");
             return false;
         }
+        if (btn.disabled || btn.getAttribute("aria-disabled") === "true" || btn.hasAttribute("disabled")) {
+            log("SA Builder: addSaButton is disabled; click skipped");
+            return false;
+        }
         btn.click();
         log("SA Builder: Add button clicked");
         return true;
+    }
+
+    function isSAModalVisible(modal) {
+        if (!modal || modal.isConnected === false) return false;
+        var style = null;
+        try {
+            style = window.getComputedStyle(modal);
+        } catch (e) {}
+        if (style && (style.display === "none" || style.visibility === "hidden" ||
+            style.visibility === "collapse" || style.opacity === "0")) {
+            return false;
+        }
+        try {
+            if (modal.getClientRects().length > 0) return true;
+        } catch (e2) {}
+        return !!(modal.classList && (modal.classList.contains("in") || modal.classList.contains("show")));
+    }
+
+    function getActiveSAModal() {
+        var modals = document.querySelectorAll("#ajaxModal, .modal");
+        for (var i = modals.length - 1; i >= 0; i--) {
+            if (isSAModalVisible(modals[i])) return modals[i];
+        }
+        return null;
+    }
+
+    function getSAModalDiagnostics() {
+        var modals = document.querySelectorAll("#ajaxModal, .modal");
+        if (!modals.length) return "no modal candidates";
+        var details = [];
+        for (var i = 0; i < modals.length && i < 5; i++) {
+            var modal = modals[i];
+            var style = null;
+            try {
+                style = window.getComputedStyle(modal);
+            } catch (e) {}
+            var rectCount = 0;
+            try {
+                rectCount = modal.getClientRects().length;
+            } catch (e2) {}
+            var content = !!modal.querySelector("#modalbody, .modal-body, .modal-content, .modal-dialog, form, [role='document']");
+            details.push(
+                (modal.id ? "#" + modal.id : ".modal") +
+                " class=" + String(modal.className || "") +
+                " display=" + (style ? style.display : "?") +
+                " visibility=" + (style ? style.visibility : "?") +
+                " opacity=" + (style ? style.opacity : "?") +
+                " rects=" + rectCount +
+                " content=" + content
+            );
+        }
+        return details.join(" | ");
     }
 
     // Wait for modal to appear and be ready
@@ -34732,17 +35623,22 @@
         var start = Date.now();
         var maxTime = timeoutMs || 10000;
         while (Date.now() - start < maxTime) {
-            var modal = document.getElementById("ajaxModal");
-            if (modal && modal.classList.contains("in")) {
-                var modalBody = modal.querySelector("#modalbody, .modal-body");
+            var modal = getActiveSAModal();
+            if (modal) {
+                var modalBody = modal.querySelector("#modalbody, .modal-body, .modal-content, .modal-dialog, form, [role='document']");
                 if (modalBody) {
-                    await sleep(500);
-                    return modal;
+                    await sleep(250);
+                    if (isSAModalVisible(modal) && modal.querySelector("#modalbody, .modal-body, .modal-content, .modal-dialog, form, [role='document']")) {
+                        return modal;
+                    }
                 }
             }
-            await sleep(300);
+            await sleep(200);
         }
-        return null;
+        var lastModal = getActiveSAModal();
+        return lastModal && lastModal.querySelector("#modalbody, .modal-body, .modal-content, .modal-dialog, form, [role='document']")
+            ? lastModal
+            : null;
     }
 
     // Wait for modal to close
@@ -34750,13 +35646,24 @@
         var start = Date.now();
         var maxTime = timeoutMs || 10000;
         while (Date.now() - start < maxTime) {
-            var modal = document.getElementById("ajaxModal");
-            if (!modal || !modal.classList.contains("in")) {
-                return true;
+            if (!getActiveSAModal()) {
+                await sleep(250);
+                if (!getActiveSAModal()) return true;
             }
-            await sleep(300);
+            await sleep(200);
         }
-        return false;
+        return !getActiveSAModal();
+    }
+
+    async function waitForBPLAddModal() {
+        var modal = await waitForSAModal(15000);
+        if (modal) return modal;
+        log("PLAP Builder: add modal not detected on first wait; rechecking without clicking Add again. " + getSAModalDiagnostics());
+        modal = await waitForSAModal(4000);
+        if (!modal) {
+            log("PLAP Builder: add modal still not detected after second check. " + getSAModalDiagnostics());
+        }
+        return modal;
     }
 
     // Click Select2 field to open dropdown and force options to load
@@ -58023,6 +58930,21 @@
             await runImportFromLibrary();
         });
 
+        var codeListFormatterBtn = document.createElement("button");
+        codeListFormatterBtn.textContent = "Code List Formatter";
+        codeListFormatterBtn.style.background = "#168a72";
+        codeListFormatterBtn.style.color = "#fff";
+        codeListFormatterBtn.style.border = "none";
+        codeListFormatterBtn.style.borderRadius = scale(BUTTON_BORDER_RADIUS_PX);
+        codeListFormatterBtn.style.padding = scale(BUTTON_PADDING_PX);
+        codeListFormatterBtn.style.fontSize = scale(PANEL_FONT_SIZE_PX);
+        codeListFormatterBtn.style.cursor = "pointer";
+        codeListFormatterBtn.style.fontWeight = "500";
+        codeListFormatterBtn.style.transition = "background 0.2s";
+        codeListFormatterBtn.onmouseenter = function() { this.style.background = "#106b59"; };
+        codeListFormatterBtn.onmouseleave = function() { this.style.background = "#168a72"; };
+        codeListFormatterBtn.addEventListener("click", runCodeListFormatter);
+
         var openEligBtn = document.createElement("button");
         openEligBtn.textContent = "Cohort Eligibility";
         openEligBtn.style.background = "#4a90e2";
@@ -58379,6 +59301,25 @@
             await runBuildProcedureLog();
         });
 
+        var segmentBuilderBtn = document.createElement("button");
+        segmentBuilderBtn.textContent = "Segment Builder";
+        segmentBuilderBtn.style.background = "#168a72";
+        segmentBuilderBtn.style.color = "#fff";
+        segmentBuilderBtn.style.border = "none";
+        segmentBuilderBtn.style.borderRadius = scale(BUTTON_BORDER_RADIUS_PX);
+        segmentBuilderBtn.style.padding = scale(BUTTON_PADDING_PX);
+        segmentBuilderBtn.style.fontSize = scale(PANEL_FONT_SIZE_PX);
+        segmentBuilderBtn.style.cursor = "pointer";
+        segmentBuilderBtn.style.fontWeight = "500";
+        segmentBuilderBtn.style.transition = "background 0.2s";
+        segmentBuilderBtn.onmouseenter = function() { this.style.background = "#106b59"; };
+        segmentBuilderBtn.onmouseleave = function() { this.style.background = "#168a72"; };
+        segmentBuilderBtn.addEventListener("click", function() {
+            if (window.SegmentBuilder && typeof window.SegmentBuilder.run === "function") {
+                window.SegmentBuilder.run();
+            }
+        });
+
         var aprBtn = document.createElement("button");
         aprBtn.textContent = "Activity Plan Removal";
         aprBtn.style.background = "#c0392b";
@@ -58491,7 +59432,7 @@
 
         // Apply glassmorphism theme to all panel buttons if glass theme is active
         if (glass) {
-            var allPanelBtns = [svcBtn, runBarcodeBtn, pullLabBarcodeBtn, labPanelsBuilderBtn, saBuilderBtn, importFromLibBtn, archiveUpdateFormsBtn, editFormsBtn, copyFormsBtn, copyAPlanBtn, searchMethodsBtn, formalExpressionEditorBtn, parseDeviationBtn, bplBtn, aprBtn, importEligBtn, clearMappingBtn, copyMappingBtn, findFormAndEventsBtn, parseMethodBtn, openEligBtn, subjectEligBtn, parseStudyEventBtn, parseFormsBtn, formPreviewBtn, editStudyEventsBtn, pauseBtn, clearLogsBtn, toggleLogsBtn, downloadDtsBtn, printBarcodesBtn, autoResaverBtn, editItemRefBtn];
+            var allPanelBtns = [svcBtn, runBarcodeBtn, pullLabBarcodeBtn, labPanelsBuilderBtn, saBuilderBtn, importFromLibBtn, codeListFormatterBtn, archiveUpdateFormsBtn, editFormsBtn, copyFormsBtn, copyAPlanBtn, searchMethodsBtn, formalExpressionEditorBtn, parseDeviationBtn, bplBtn, segmentBuilderBtn, aprBtn, importEligBtn, clearMappingBtn, copyMappingBtn, findFormAndEventsBtn, parseMethodBtn, openEligBtn, subjectEligBtn, parseStudyEventBtn, parseFormsBtn, formPreviewBtn, editStudyEventsBtn, pauseBtn, clearLogsBtn, toggleLogsBtn, downloadDtsBtn, printBarcodesBtn, autoResaverBtn, editItemRefBtn];
             for (var gi = 0; gi < allPanelBtns.length; gi++) {
                 var gb = allPanelBtns[gi];
                 gb.className = "ie-btn-primary";
@@ -58514,8 +59455,10 @@
             { el: labPanelsBuilderBtn, id: "Lab Panels Builder" },
             // { el: saBuilderBtn, label: "Scheduled Activities Builder" },
             { el: bplBtn, id: "PLAP Builder" },
+            { el: segmentBuilderBtn, id: "Segment Builder" },
             { el: aprBtn, id: "Activity Plan Removal" },
             { el: importFromLibBtn, id: "Import From Library" },
+            { el: codeListFormatterBtn, id: "Mapping List Formatter" },
             { el: archiveUpdateFormsBtn, id: "Archive/Update Forms" },
             { el: editFormsBtn, id: "Edit Forms" },
             { el: copyFormsBtn, id: "Copy Activity Forms"},

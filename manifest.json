@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ClinSpark Extension",
-  "version": "4.6.84",
-  "description": "Runs the matching ClinSpark automator on production, test, and validation ClinSpark environments.",
+  "version": "4.7.0",
+  "description": "Runs the ClinSpark production, test, CRC fallback, and validation automators.",
   "icons": {
     "16": "icons/icon16.png",
     "48": "icons/icon48.png",
@@ -22,7 +22,8 @@
         "https://cenexel.clinspark.com/*"
       ],
       "js": [
-        "ClinSpark Automator.js"
+        "ClinSpark Automator.js",
+        "ClinSpark Segment Builder.js"
       ],
       "run_at": "document_idle"
     },
@@ -31,7 +32,9 @@
         "https://cenexeltest.clinspark.com/*"
       ],
       "js": [
-        "ClinSpark Test Automator.js"
+        "ClinSpark Test Automator.js",
+        "ClinSpark CRC Automator.js",
+        "ClinSpark Segment Builder.js"
       ],
       "run_at": "document_idle"
     },
