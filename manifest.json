@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ClinSpark Extension",
-  "version": "4.7.0",
+  "version": "4.7.36",
   "description": "Runs the ClinSpark production, test, CRC fallback, and validation automators.",
   "icons": {
     "16": "icons/icon16.png",
@@ -22,6 +22,7 @@
         "https://cenexel.clinspark.com/*"
       ],
       "js": [
+        "INC-EXC Cleaner.js",
         "ClinSpark Automator.js",
         "ClinSpark Segment Builder.js"
       ],
@@ -32,6 +33,7 @@
         "https://cenexeltest.clinspark.com/*"
       ],
       "js": [
+        "INC-EXC Cleaner.js",
         "ClinSpark Test Automator.js",
         "ClinSpark CRC Automator.js",
         "ClinSpark Segment Builder.js"
@@ -43,6 +45,7 @@
         "https://cenexel-val.clinspark.com/*"
       ],
       "js": [
+        "INC-EXC Cleaner.js",
         "ClinSpark Val Automator.js"
       ],
       "run_at": "document_idle"
@@ -53,6 +56,19 @@
     "https://cenexeltest.clinspark.com/*",
     "https://cenexel-val.clinspark.com/*",
     "https://act-master-schedule.onrender.com/*"
+  ],
+  "web_accessible_resources": [
+    {
+      "resources": [
+        "vendor/pdfjs/pdf.min.mjs",
+        "vendor/pdfjs/pdf.worker.min.mjs"
+      ],
+      "matches": [
+        "https://cenexel.clinspark.com/*",
+        "https://cenexeltest.clinspark.com/*",
+        "https://cenexel-val.clinspark.com/*"
+      ]
+    }
   ],
   "background": {
     "service_worker": "method-library-worker.js"

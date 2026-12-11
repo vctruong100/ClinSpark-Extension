@@ -2,7 +2,7 @@
 // ==UserScript==
 // @name        ClinSpark Automator
 // @namespace   vinh.activity.plan.state
-// @version     3.6.82
+// @version     3.7.14
 // @description Automate various tasks in ClinSpark platform
 // @match       https://cenexel.clinspark.com/*
 // @updateURL    https://raw.githubusercontent.com/vctruong100/Automator/main/ClinSpark%20Automator.js
@@ -4675,6 +4675,7 @@
     var IFL_MODAL_TIMEOUT = 15000;
     var IFL_SELECT_POLL_INTERVAL = 80;
     var IFL_FORM_POPULATE_TIMEOUT = 10000;
+    var IFL_SAVE_COMPLETION_TIMEOUT = 180000;
     var IFL_MODAL_CLOSE_TIMEOUT = 12000;
     var IFL_INTER_ITEM_DELAY = 800;
     var IFL_CANCELED = false;
@@ -4807,11 +4808,62 @@
         return false;
     }
 
-    function ifl_detectSaveSuccess() {
+    function ifl_getActiveImportModal() {
+        var modals = document.querySelectorAll("#ajaxModal, .modal.in, .modal.show");
+        for (var i = modals.length - 1; i >= 0; i--) {
+            var modal = modals[i];
+            if (!modal || modal.isConnected === false) continue;
+            var style = null;
+            try { style = window.getComputedStyle(modal); } catch (e) {}
+            if (style && (style.display === "none" || style.visibility === "hidden" || style.opacity === "0")) continue;
+            if (modal.getClientRects && modal.getClientRects().length === 0) continue;
+            return modal;
+        }
+        return null;
+    }
+
+    function ifl_isSaveProcessing(modal) {
+        if (!modal) return false;
+        var spinner = modal.querySelector(".fa-spinner.fa-spin, .spinner-border, [aria-busy='true'], [role='progressbar']");
+        var text = modal.textContent || "";
+        return !!spinner || /processing update,\s*please wait/i.test(text);
+    }
+
+    function ifl_detectSaveSuccess(modal) {
         if (IFL_SHOW_FORM_URL_PATTERN.test(location.href)) return true;
-        var successEl = document.querySelector(".alert-success, .modal .alert-success, .bootbox .alert-success");
+        var successEl = (modal || document).querySelector(".alert-success");
         if (successEl) return true;
         return false;
+    }
+
+    async function ifl_waitForSaveCompletion(timeoutMs) {
+        var start = Date.now();
+        var max = timeoutMs || IFL_SAVE_COMPLETION_TIMEOUT;
+        var sawProcessing = false;
+        while (Date.now() - start < max) {
+            if (IFL_CANCELED || ifl_isCancelRequested()) return { state: "canceled" };
+            if (IFL_SHOW_FORM_URL_PATTERN.test(location.href)) return { state: "success", redirected: true };
+
+            var modal = ifl_getActiveImportModal();
+            if (!modal) return { state: "success", closed: true };
+
+            var alertEl = modal.querySelector(".modal-body .alert-danger, .alert-danger");
+            if (alertEl) {
+                return { state: "error", message: (alertEl.textContent || "").trim().substring(0, 200), alert: alertEl };
+            }
+
+            var processing = ifl_isSaveProcessing(modal);
+            if (processing) sawProcessing = true;
+            if (!processing && ifl_detectSaveSuccess(modal)) return { state: "success" };
+            await sleep(250);
+        }
+
+        var finalModal = ifl_getActiveImportModal();
+        return {
+            state: "timeout",
+            processing: ifl_isSaveProcessing(finalModal),
+            sawProcessing: sawProcessing
+        };
     }
 
     function ifl_readFormOptions() {
@@ -6497,6 +6549,7 @@
         var STATUS_IN_PROGRESS = "In Progress";
         var STATUS_COMPLETED = "Completed";
         var STATUS_FAILED = "Failed";
+        var STATUS_REVIEW = "To be Reviewed";
 
         var state = [];
         for (var i = 0; i < selectedItems.length; i++) {
@@ -6630,7 +6683,7 @@
         }
 
         function updateUI() {
-            var completed = 0, failed = 0, inProgress = 0, pending = 0;
+            var completed = 0, failed = 0, inProgress = 0, pending = 0, review = 0;
             for (var ui = 0; ui < state.length; ui++) {
                 var s = state[ui];
                 var badge = rows[ui].badge;
@@ -6655,12 +6708,18 @@
                     badge.style.color = "#fca5a5";
                     failed++;
                     if (s.error) rows[ui].label.title = s.error;
+                } else if (s.status === STATUS_REVIEW) {
+                    badge.textContent = STATUS_REVIEW;
+                    badge.style.background = "rgba(245,158,11,0.25)";
+                    badge.style.color = "#fcd34d";
+                    review++;
+                    if (s.error) rows[ui].label.title = s.error;
                 }
             }
             var elapsed = Date.now() - startTime;
             var avgPer = completed > 0 ? elapsed / completed : 0;
             var remaining = avgPer > 0 ? avgPer * (pending + inProgress) : 0;
-            summaryDiv.textContent = "Total: " + state.length + " | Done: " + completed + " | Failed: " + failed + " | Elapsed: " + formatTime(elapsed) + (remaining > 0 ? " | ETA: ~" + formatTime(remaining) : "");
+            summaryDiv.textContent = "Total: " + state.length + " | Done: " + completed + " | Failed: " + failed + " | To be Reviewed: " + review + " | Elapsed: " + formatTime(elapsed) + (remaining > 0 ? " | ETA: ~" + formatTime(remaining) : "");
         }
 
         timerInterval = setInterval(updateUI, 500);
@@ -6697,7 +6756,8 @@
             STATUS_PENDING: STATUS_PENDING,
             STATUS_IN_PROGRESS: STATUS_IN_PROGRESS,
             STATUS_COMPLETED: STATUS_COMPLETED,
-            STATUS_FAILED: STATUS_FAILED
+            STATUS_FAILED: STATUS_FAILED,
+            STATUS_REVIEW: STATUS_REVIEW
         };
     }
 
@@ -6737,6 +6797,7 @@
         // Persist initial state
         ifl_persistProgress(progress, selectedItems, startIdx);
 
+        var refreshAfterReview = false;
         for (var idx = startIdx; idx < selectedItems.length; idx++) {
             if (IFL_CANCELED || ifl_isCancelRequested()) {
                 IFL_CANCELED = true;
@@ -6749,6 +6810,11 @@
             }
 
             var item = selectedItems[idx];
+            if (progress.state[idx].status === progress.STATUS_COMPLETED ||
+                progress.state[idx].status === progress.STATUS_REVIEW) {
+                log("IFL: skipping terminal item " + (idx + 1) + " [" + progress.state[idx].status + "]");
+                continue;
+            }
             progress.setStatus(idx, progress.STATUS_IN_PROGRESS);
             ifl_persistProgress(progress, selectedItems, idx);
             log("IFL: processing " + (idx + 1) + "/" + selectedItems.length + ": " + item.studyName + " / " + item.originalName);
@@ -6845,6 +6911,7 @@
                 var saveAttempts = 0;
                 var maxSaveAttempts = 2;
                 var saveFailed = false;
+                var stopBatchForUnconfirmedSave = false;
 
                 while (saveAttempts < maxSaveAttempts) {
                     if (IFL_CANCELED || ifl_isCancelRequested()) throw new Error("Canceled");
@@ -6854,39 +6921,17 @@
                     saveBtn.click();
                     log("IFL: clicked Save (attempt " + saveAttempts + ")");
 
-                    // Wait for modal to close or error alert
-                    var start = Date.now();
-                    var closed = false;
-                    var errorDetected = false;
-                    var successDetected = false;
-                    while (Date.now() - start < IFL_MODAL_CLOSE_TIMEOUT) {
-                        if (IFL_CANCELED || ifl_isCancelRequested()) throw new Error("Canceled");
-                        if (ifl_detectSaveSuccess()) {
-                            successDetected = true;
-                            log("IFL: save success detected after click");
-                            break;
-                        }
-                        // Check for error alert in modal
-                        var alertEl = document.querySelector(".modal-body .alert-danger, .modal .alert-danger");
-                        if (alertEl) {
-                            var alertText = alertEl.textContent || "";
-                            log("IFL: error alert detected: " + alertText.trim().substring(0, 120));
-                            // Dismiss the alert
-                            var dismissBtn = alertEl.querySelector("button.close, [data-dismiss='alert']");
-                            if (dismissBtn) dismissBtn.click();
-                            errorDetected = true;
-                            break;
-                        }
-                        var m = document.querySelector(".modal.in, .modal.show");
-                        if (!m || m.style.display === "none") { closed = true; break; }
-                        var mb = document.querySelector(".modal-body");
-                        if (!mb) { closed = true; break; }
-                        await sleep(150);
+                    var completion = await ifl_waitForSaveCompletion(IFL_SAVE_COMPLETION_TIMEOUT);
+                    if (completion.state === "canceled") throw new Error("Canceled");
+                    if (completion.state === "success") {
+                        log("IFL: save completion confirmed");
+                        break;
                     }
 
-                    if (closed || successDetected) break; // Save succeeded
-
-                    if (errorDetected && saveAttempts < maxSaveAttempts) {
+                    if (completion.state === "error" && saveAttempts < maxSaveAttempts) {
+                        log("IFL: error alert detected: " + (completion.message || "").substring(0, 120));
+                        var dismissBtn = completion.alert && completion.alert.querySelector("button.close, [data-dismiss='alert']");
+                        if (dismissBtn) dismissBtn.click();
                         log("IFL: retrying — re-selecting study/form before next save attempt");
                         await sleep(300);
                         // Re-select study
@@ -6925,17 +6970,24 @@
                         continue; // Retry save
                     }
 
-                    if (errorDetected) {
+                    if (completion.state === "error") {
                         saveFailed = true;
                         break;
                     }
-                    // Timeout without an error usually means ClinSpark accepted the save but did not close the modal.
-                    log("IFL: save confirmation timed out without an error; treating as submitted");
+                    stopBatchForUnconfirmedSave = true;
+                    saveFailed = true;
+                    log("IFL: save completion was not confirmed within " +
+                        Math.round(IFL_SAVE_COMPLETION_TIMEOUT / 1000) +
+                        "s; stopping the batch without starting another form");
                     break;
                 }
 
                 if (saveFailed) {
-                    throw new Error("Save failed after " + saveAttempts + " attempt(s) — modal error or timeout");
+                    var saveError = new Error(stopBatchForUnconfirmedSave
+                        ? "Save is still processing or its result is unknown. The remaining forms were not started."
+                        : "Save failed after " + saveAttempts + " attempt(s) — modal error");
+                    if (stopBatchForUnconfirmedSave) saveError.stopBatch = true;
+                    throw saveError;
                 }
 
                 // Save succeeded — mark as completed
@@ -6971,10 +7023,26 @@
                 }
                 log("IFL: FAILED " + item.studyName + " / " + item.originalName + " \u2014 " + errMsg);
                 progress.setStatus(idx, progress.STATUS_FAILED, errMsg);
+                if (err && err.stopBatch) {
+                    var reviewMessage = "Save exceeded 3 minutes without confirmation. Marked To be Reviewed; remaining forms will resume after refresh.";
+                    progress.setStatus(idx, progress.STATUS_REVIEW, reviewMessage);
+                    ifl_persistProgress(progress, selectedItems, idx + 1);
+                    refreshAfterReview = true;
+                    log("IFL: save remained unconfirmed after 3 minutes; marked item To be Reviewed and saved the next index for resume");
+                    break;
+                }
                 ifl_persistProgress(progress, selectedItems, idx + 1);
                 await ifl_closeImportModal();
                 await sleep(500);
             }
+        }
+
+        if (refreshAfterReview) {
+            log("IFL: refreshing list page to resume at the next import");
+            progress.close();
+            await sleep(300);
+            location.reload();
+            return;
         }
 
         log("IFL: import loop finished");
@@ -7027,7 +7095,7 @@
         var allDone = true;
         for (var i = nextIdx; i < saved.items.length; i++) {
             var st = saved.statuses && saved.statuses[i] ? saved.statuses[i].status : "Pending";
-            if (st !== "Completed" && st !== "Failed") { allDone = false; break; }
+            if (st !== "Completed" && st !== "Failed" && st !== "To be Reviewed") { allDone = false; break; }
         }
         if (allDone && nextIdx >= saved.items.length) {
             log("IFL: resume — all items already processed, showing final progress");
@@ -7239,6 +7307,25 @@
     function bplDetectExampleTimeColumn() {
         return bplDetectTableColumn("Example Time");
     }
+    function bplSubtractTimepointOffsetFromParts(days, hours, minutes, seconds, preReference, offsetSeconds, offsetKnown) {
+        var result = { days: days, hours: hours, minutes: minutes, seconds: seconds, preReference: !!preReference };
+        var offset = Number(offsetSeconds);
+        if (!offsetKnown || offsetSeconds === null || !isFinite(offset) || Math.floor(offset) !== offset) {
+            return result;
+        }
+        var totalSeconds = (((Number(days) || 0) * 24 + (Number(hours) || 0)) * 60 + (Number(minutes) || 0)) * 60 + (Number(seconds) || 0);
+        totalSeconds = (result.preReference ? -totalSeconds : totalSeconds) - offset;
+        result.preReference = totalSeconds < 0;
+        totalSeconds = Math.abs(totalSeconds);
+        result.days = Math.floor(totalSeconds / 86400);
+        totalSeconds %= 86400;
+        result.hours = Math.floor(totalSeconds / 3600);
+        totalSeconds %= 3600;
+        result.minutes = Math.floor(totalSeconds / 60);
+        result.seconds = totalSeconds % 60;
+        return result;
+    }
+
     function bplParseTimepointText(raw) {
         var result = {
             raw: raw || "",
@@ -7321,7 +7408,10 @@
     function scanExistingBPLTableEnhanced() {
         var result = {
             existingKeys: [],
-            saTableItems: []
+            saTableItems: [],
+            hasTimepointColumn: false,
+            hasExampleTimeColumn: false,
+            isRandomizationPlan: false
         };
         var tbody = document.getElementById("saTableBody");
         if (!tbody) {
@@ -7332,6 +7422,9 @@
         var exampleTimeColIndex = bplDetectExampleTimeColumn();
         var hasTimepoint = timepointColIndex !== -1;
         var hasExampleTime = exampleTimeColIndex !== -1;
+        result.hasTimepointColumn = hasTimepoint;
+        result.hasExampleTimeColumn = hasExampleTime;
+        result.isRandomizationPlan = hasTimepoint && hasExampleTime;
         log("BPL: enhanced scan - hasTimepoint=" + hasTimepoint + ", timepointColIndex=" + timepointColIndex + ", hasExampleTime=" + hasExampleTime + ", exampleTimeColIndex=" + exampleTimeColIndex);
 
         // Use native HTMLCollection (tbody.rows) instead of querySelectorAll
@@ -7442,7 +7535,8 @@
                 scheduledActivityId: bplGetScheduledActivityIdFromRow(rows[i], editLinkMap[i] || "")
             });
         }
-        log("BPL: enhanced scan complete - " + result.saTableItems.length + " items collected, " + skippedArchived + " archived skipped, " + skippedDuplicate + " duplicates skipped");
+        bplApplyInitialTimepointOffsets(result.saTableItems, result.isRandomizationPlan);
+        log("BPL: enhanced scan complete - " + result.saTableItems.length + " items collected, " + skippedArchived + " archived skipped, " + skippedDuplicate + " duplicates skipped; randomizationPlan=" + result.isRandomizationPlan);
         return result;
     }
 
@@ -7597,6 +7691,140 @@
         if (parts.length >= 2) totalSeconds += (parseInt(parts[1]) || 0) * 60;
         if (parts.length >= 3) totalSeconds += parseInt(parts[2]) || 0;
         return isNegative ? -totalSeconds : totalSeconds;
+    }
+
+    function bplParseStrictTimepointSeconds(timepointText, preReference) {
+        var raw = String(timepointText || "").trim().replace(/\(\s*\*\s*\)/g, "").replace(/\(\d+\)\s*$/, "").trim();
+        if (!raw) return null;
+        var negative = !!preReference || raw.charAt(0) === "-";
+        raw = raw.replace(/^[+-]/, "").replace(/[*()]/g, "").trim();
+        var match = raw.match(/^(\d+):(\d{1,2})(?::(\d{1,2}))?$/);
+        if (!match) return null;
+        var hours = parseInt(match[1], 10);
+        var minutes = parseInt(match[2], 10);
+        var seconds = match[3] === undefined ? 0 : parseInt(match[3], 10);
+        if (!isFinite(hours) || minutes > 59 || seconds > 59) return null;
+        var total = (hours * 3600) + (minutes * 60) + seconds;
+        return negative ? -total : total;
+    }
+
+    function bplParseExampleTimeForOffset(value) {
+        var match = String(value || "").trim().match(/^(\d{1,2})([A-Za-z]{3})(\d{4})\s+(\d{2}):(\d{2}):(\d{2})(?:\s+([A-Za-z]{2,5}))?$/);
+        if (!match) return null;
+        var monthName = match[2].toLowerCase();
+        var monthIndex = BPL_MONTH_NAMES.map(function(name) { return name.toLowerCase(); }).indexOf(monthName);
+        if (monthIndex < 0) return null;
+        var day = parseInt(match[1], 10);
+        var year = parseInt(match[3], 10);
+        var hour = parseInt(match[4], 10);
+        var minute = parseInt(match[5], 10);
+        var second = parseInt(match[6], 10);
+        var wallTime = Date.UTC(year, monthIndex, day, hour, minute, second);
+        var check = new Date(wallTime);
+        if (check.getUTCFullYear() !== year || check.getUTCMonth() !== monthIndex || check.getUTCDate() !== day ||
+            check.getUTCHours() !== hour || check.getUTCMinutes() !== minute || check.getUTCSeconds() !== second) return null;
+        var zone = (match[7] || "").toUpperCase();
+        var zoneOffsets = {
+            UTC: 0, GMT: 0,
+            PST: -480, PDT: -420,
+            MST: -420, MDT: -360,
+            CST: -360, CDT: -300,
+            EST: -300, EDT: -240,
+            AKST: -540, AKDT: -480,
+            HST: -600
+        };
+        var hasKnownOffset = Object.prototype.hasOwnProperty.call(zoneOffsets, zone);
+        return {
+            wallTime: wallTime,
+            utcTime: hasKnownOffset ? wallTime - (zoneOffsets[zone] * 60000) : wallTime,
+            zone: zone,
+            hasKnownOffset: hasKnownOffset
+        };
+    }
+
+    function bplGetExampleTimeDeltaSeconds(fromValue, toValue) {
+        var from = bplParseExampleTimeForOffset(fromValue);
+        var to = bplParseExampleTimeForOffset(toValue);
+        if (!from || !to) return null;
+        var milliseconds;
+        if (from.zone === to.zone) {
+            milliseconds = to.wallTime - from.wallTime;
+        } else if (from.hasKnownOffset && to.hasKnownOffset) {
+            milliseconds = to.utcTime - from.utcTime;
+        } else {
+            return null;
+        }
+        if (milliseconds % 1000 !== 0) return null;
+        return milliseconds / 1000;
+    }
+
+    function bplFormatTimepointOffsetDuration(seconds) {
+        var numeric = Number(seconds);
+        if (!isFinite(numeric) || Math.floor(numeric) !== numeric) return "unknown";
+        var sign = numeric < 0 ? "-" : "";
+        var absolute = Math.abs(numeric);
+        var hours = Math.floor(absolute / 3600);
+        var minutes = Math.floor((absolute % 3600) / 60);
+        var remainingSeconds = absolute % 60;
+        return sign + hours + "h " + String(minutes).padStart(2, "0") + "m " + String(remainingSeconds).padStart(2, "0") + "s";
+    }
+
+    function bplApplyInitialTimepointOffsets(saTableItems, isRandomizationPlan) {
+        var referencesBySegment = {};
+        saTableItems = saTableItems || [];
+        for (var i = 0; i < saTableItems.length; i++) {
+            var item = saTableItems[i];
+            item.timepointOffsetKnown = false;
+            item.timepointOffsetSeconds = null;
+            item.isRandomizationPlan = !!isRandomizationPlan;
+            if (!isRandomizationPlan) {
+                item.timepointOffsetKnown = true;
+                item.timepointOffsetSeconds = 0;
+                continue;
+            }
+            if (item.refActivity) {
+                item.timepointOffsetKnown = true;
+                item.timepointOffsetSeconds = 0;
+            }
+            if (!item.refActivity || item.archived) continue;
+            var referenceTimepoint = bplParseStrictTimepointSeconds(item.timepointRaw || item.timepointCleaned, item.preReference);
+            var referenceExample = bplParseExampleTimeForOffset(item.exampleTime);
+            if (referenceTimepoint === null || !referenceExample) continue;
+            if (!referencesBySegment[item.segment]) referencesBySegment[item.segment] = [];
+            referencesBySegment[item.segment].push({
+                studyEvent: normalizeSAText(item.studyEvent || "").toLowerCase(),
+                timepointSeconds: referenceTimepoint,
+                exampleTime: item.exampleTime,
+                parsedExampleTime: referenceExample
+            });
+        }
+        if (!isRandomizationPlan) return;
+        for (var ti = 0; ti < saTableItems.length; ti++) {
+            var target = saTableItems[ti];
+            if (target.refActivity) continue;
+            var references = referencesBySegment[target.segment] || [];
+            if (!references.length) continue;
+            var targetEvent = normalizeSAText(target.studyEvent || "").toLowerCase();
+            var sameEventReferences = references.filter(function(reference) {
+                return reference.studyEvent === targetEvent;
+            });
+            if (sameEventReferences.length) references = sameEventReferences;
+            var reference = references[0];
+            if (references.length > 1) {
+                var ambiguous = references.some(function(candidate) {
+                    return candidate.timepointSeconds !== reference.timepointSeconds ||
+                        bplGetExampleTimeDeltaSeconds(reference.exampleTime, candidate.exampleTime) !== 0;
+                });
+                if (ambiguous) continue;
+            }
+            var targetTimepoint = bplParseStrictTimepointSeconds(target.timepointRaw || target.timepointCleaned, target.preReference);
+            var deltaFromReference = bplGetExampleTimeDeltaSeconds(reference.exampleTime, target.exampleTime);
+            if (targetTimepoint === null || deltaFromReference === null) continue;
+            var inferredOffset = targetTimepoint - (reference.timepointSeconds + deltaFromReference);
+            if (!isFinite(inferredOffset) || Math.floor(inferredOffset) !== inferredOffset) continue;
+            target.timepointOffsetSeconds = inferredOffset;
+            target.timepointOffsetKnown = true;
+        }
     }
 
     function bplComputeExampleTimeFromPrevious(previousExampleTime, previousTimepoint, newTimepoint, previousPreReference, newPreReference) {
@@ -7882,6 +8110,17 @@
                     autoData.timepointRaw = saItem.timepointRaw || autoData.timepointRaw || "";
                     autoData.timepointCleaned = saItem.timepointCleaned || autoData.timepointCleaned || "";
                     autoData.timepointDisplay = saItem.timepointDisplay || autoData.timepointDisplay || "";
+                    if (typeof autoData.preWindowTouched === "undefined") autoData.preWindowTouched = !!(autoData.preWindow && String(autoData.preWindow).trim());
+                    if (typeof autoData.postWindowTouched === "undefined") autoData.postWindowTouched = !!(autoData.postWindow && String(autoData.postWindow).trim());
+                    if (!autoData.timepointOffsetTouched && !autoData.modified) {
+                        autoData.timepointOffsetSeconds = saItem.timepointOffsetKnown ? saItem.timepointOffsetSeconds : null;
+                        autoData.timepointOffsetKnown = !!saItem.timepointOffsetKnown;
+                    }
+                    autoData.timepointOffsetTouched = !!autoData.timepointOffsetTouched;
+                    autoData.timepointOffsetInvalid = false;
+                    if (autoData.originalValues && typeof autoData.originalValues.timepointOffsetSeconds === "undefined") {
+                        autoData.originalValues.timepointOffsetSeconds = saItem.timepointOffsetKnown ? saItem.timepointOffsetSeconds : null;
+                    }
                     autoData.visibilityMustBeSet = saItem.visibilityMustBeSet || false;
                     autoData.visibilityAlreadySet = saItem.visibilityAlreadySet || false;
                     if (!autoData.modified && saItem.exampleTime) {
@@ -7967,6 +8206,12 @@
                     tpSeconds = parseInt(tpParts[2]) || 0;
                 }
             }
+            var adjustedTimepoint = bplSubtractTimepointOffsetFromParts(tpDays, tpHours, tpMinutes, tpSeconds, saItem.preReference, saItem.timepointOffsetSeconds, saItem.timepointOffsetKnown);
+            tpDays = adjustedTimepoint.days;
+            tpHours = adjustedTimepoint.hours;
+            tpMinutes = adjustedTimepoint.minutes;
+            tpSeconds = adjustedTimepoint.seconds;
+            var effectivePreReference = adjustedTimepoint.preReference;
             var newKey = matchedSegVal + "|" + (matchedFormVal || saItem.form) + "|" + newIndex;
             mergedFormDataStore[newKey] = {
                 days: tpDays,
@@ -7976,10 +8221,16 @@
                 hidden: saItem.hidden || false,
                 mandatory: true,
                 enforce: false,
-                preWindow: "",
-                postWindow: "",
+                preWindow: null,
+                postWindow: null,
+                preWindowTouched: false,
+                postWindowTouched: false,
+                timepointOffsetSeconds: saItem.timepointOffsetKnown ? saItem.timepointOffsetSeconds : null,
+                timepointOffsetKnown: !!saItem.timepointOffsetKnown,
+                timepointOffsetTouched: false,
+                timepointOffsetInvalid: false,
                 refActivity: saItem.refActivity || false,
-                preReference: saItem.preReference || false,
+                preReference: effectivePreReference,
                 visibilityMustBeSet: saItem.visibilityMustBeSet || false,
                 visibilityAlreadySet: saItem.visibilityAlreadySet || false,
                 studyEvents: [{
@@ -8000,10 +8251,11 @@
                     hidden: saItem.hidden || false,
                     mandatory: true,
                     enforce: false,
-                    preWindow: "",
-                    postWindow: "",
+                    preWindow: null,
+                    postWindow: null,
+                    timepointOffsetSeconds: saItem.timepointOffsetKnown ? saItem.timepointOffsetSeconds : null,
                     refActivity: saItem.refActivity || false,
-                    preReference: saItem.preReference || false,
+                    preReference: effectivePreReference,
                     visibilityMustBeSet: saItem.visibilityMustBeSet || false,
                     visibilityAlreadySet: saItem.visibilityAlreadySet || false,
                     studyEventText: matchedEvText,
@@ -8013,7 +8265,7 @@
                 timepointCleaned: saItem.timepointCleaned || "",
                 timepointDisplay: saItem.timepointDisplay || "",
                 segmentRefDateTime: segRefDateTime,
-                exampleTime: saItem.exampleTime || bplComputeExampleTime(segRefDateTime, saItem.timepointCleaned || "", saItem.preReference || false)
+                exampleTime: saItem.exampleTime || (saItem.isRandomizationPlan ? "N/A" : bplComputeExampleTime(segRefDateTime, saItem.timepointCleaned || "", saItem.preReference || false))
             };
             saItemCount = saItemCount + 1;
         }
@@ -8185,6 +8437,13 @@
                 if (fd.refActivity) {
                     refCount = refCount + 1;
                 }
+                if (fd.timepointOffsetInvalid) {
+                    errors.push("Timepoint Offset must be a whole number of seconds.");
+                }
+                if (fd.refActivity && fd.timepointOffsetSeconds !== null &&
+                    typeof fd.timepointOffsetSeconds !== "undefined" && Number(fd.timepointOffsetSeconds) !== 0) {
+                    errors.push("Reference Activity forms cannot have a Timepoint Offset.");
+                }
             }
             if (refCount > 1) {
                 refActivitySegmentCount = refActivitySegmentCount + 1;
@@ -8237,7 +8496,7 @@
                     continue;
                 }
                 var evKey = evts[0].value || evts[0].text || "";
-                var timeKey = (fd.days || 0) + ":" + (fd.hours || 0) + ":" + (fd.minutes || 0) + ":" + (fd.seconds || 0) + ":" + (fd.preReference ? "pre" : "post");
+                var timeKey = (fd.days || 0) + ":" + (fd.hours || 0) + ":" + (fd.minutes || 0) + ":" + (fd.seconds || 0) + ":" + (fd.preReference ? "pre" : "post") + ":" + (fd.timepointOffsetSeconds || 0);
                 var sig = fEntry.text + "|" + evKey + "|" + timeKey;
                 if (!signatureMap[sig]) {
                     signatureMap[sig] = [];
@@ -8294,7 +8553,9 @@
         var copiedAllForms = null;
         var copiedAllSourceSegment = null;
         var copiedStudyEvent = null;
+        var copiedStudyEventFromList = false;
         var pasteHistory = {};
+        var pasteSEHistory = {};
         var segmentCollapseStates = {};
 
         var bplHideExisting = false;
@@ -8366,6 +8627,32 @@
 
         function saveSession() {
             saveBPLSessionState(segmentFormMap, formDataStore, segmentCheckboxStates, formInstanceCounter);
+        }
+
+        function bplCloneStudyEvents(events) {
+            return JSON.parse(JSON.stringify(Array.isArray(events) ? events : []));
+        }
+
+        function bplStudyEventsEqual(left, right) {
+            try {
+                return JSON.stringify(Array.isArray(left) ? left : []) === JSON.stringify(Array.isArray(right) ? right : []);
+            } catch (e) {
+                return false;
+            }
+        }
+
+        function bplGetNonStudyEventFingerprint(data) {
+            try {
+                var comparable = {};
+                for (var key in data) {
+                    if (Object.prototype.hasOwnProperty.call(data, key) && key !== "studyEvents" && key !== "modified") {
+                        comparable[key] = data[key];
+                    }
+                }
+                return JSON.stringify(comparable);
+            } catch (e) {
+                return null;
+            }
         }
 
         function savePanelWidths() {
@@ -8594,6 +8881,7 @@
                         e.stopPropagation();
                         e.preventDefault();
                         copiedStudyEvent = { value: val, text: txt };
+                        copiedStudyEventFromList = true;
                         log("BPL: copied study event " + txt);
                         showCopyToast("Copied: " + txt, e);
                     };
@@ -8662,9 +8950,26 @@
         formsHeader.textContent = "Forms";
 
         var formsSearch = document.createElement("input");
+        formsSearch.id = "bplFormsSearch";
         formsSearch.type = "text";
+        formsSearch.tabIndex = 0;
         formsSearch.placeholder = "Search forms...";
-        formsSearch.style.cssText = "padding:6px 8px;border:none;border-bottom:1px solid #333;background:#1e1e1e;color:#fff;font-size:12px;outline:none;";
+        formsSearch.style.cssText = "width:100%;box-sizing:border-box;position:relative;z-index:2;pointer-events:auto;user-select:text;cursor:text;flex-shrink:0;padding:6px 8px;border:none;border-bottom:1px solid #333;background:#1e1e1e;color:#fff;font-size:12px;outline:none;";
+        formsSearch.addEventListener("pointerdown", function(e) {
+            e.stopPropagation();
+            if (!this.disabled && !this.readOnly) this.focus();
+        });
+        formsSearch.addEventListener("mousedown", function(e) {
+            e.stopPropagation();
+            if (!this.disabled && !this.readOnly) this.focus();
+        });
+        formsSearch.addEventListener("click", function(e) {
+            e.stopPropagation();
+            if (!this.disabled && !this.readOnly && document.activeElement !== this) this.focus();
+        });
+        formsSearch.addEventListener("keydown", function(e) {
+            e.stopPropagation();
+        });
 
         var formsList = document.createElement("div");
         formsList.style.cssText = "flex:1;overflow-y:auto;padding:6px;";
@@ -8752,6 +9057,12 @@
                 enforce: false,
                 preWindow: "",
                 postWindow: "",
+                preWindowTouched: false,
+                postWindowTouched: false,
+                timepointOffsetSeconds: 0,
+                timepointOffsetKnown: true,
+                timepointOffsetTouched: false,
+                timepointOffsetInvalid: false,
                 refActivity: false,
                 preReference: false,
                 studyEvents: []
@@ -8937,6 +9248,7 @@
                     enforce: fd.enforce || false,
                     preWindow: fd.preWindow || "",
                     postWindow: fd.postWindow || "",
+                    timepointOffsetSeconds: fd.timepointOffsetSeconds === null ? 0 : (Number(fd.timepointOffsetSeconds) || 0),
                     refActivity: fd.refActivity || false,
                     preReference: fd.preReference || false
                 });
@@ -8967,7 +9279,7 @@
                         if (existingForms[ei].text === cf.formText) {
                             var eKey = getFormDataKey(targetSegVal, existingForms[ei].value, existingForms[ei].index);
                             var eData = formDataStore[eKey] || getDefaultFormData();
-                            if ((eData.days || 0) === cf.days && (eData.hours || 0) === cf.hours && (eData.minutes || 0) === cf.minutes && (eData.seconds || 0) === cf.seconds && (eData.preReference || false) === cf.preReference) {
+                            if ((eData.days || 0) === cf.days && (eData.hours || 0) === cf.hours && (eData.minutes || 0) === cf.minutes && (eData.seconds || 0) === cf.seconds && (eData.preReference || false) === cf.preReference && (Number(eData.timepointOffsetSeconds) || 0) === (Number(cf.timepointOffsetSeconds) || 0)) {
                                 isDuplicate = true;
                                 break;
                             }
@@ -8996,13 +9308,15 @@
                     pastedData.enforce = cf.enforce;
                     pastedData.preWindow = cf.preWindow;
                     pastedData.postWindow = cf.postWindow;
+                    pastedData.timepointOffsetSeconds = Number(cf.timepointOffsetSeconds) || 0;
+                    pastedData.timepointOffsetKnown = true;
                     pastedData.refActivity = cf.refActivity;
                     pastedData.preReference = cf.preReference;
                     pastedData.studyEvents = targetMajority ? [{ value: targetMajority.value, text: targetMajority.text }] : [];
                     var segRef = getSegmentRefDateTime(targetSegVal);
                     pastedData.segmentRefDateTime = segRef;
                     var tpStr = bplFormatTimePoint(pastedData.days || 0, pastedData.hours || 0, pastedData.minutes || 0, pastedData.seconds || 0, false);
-                    pastedData.exampleTime = bplComputeExampleTime(segRef, tpStr, pastedData.preReference || false);
+                    pastedData.exampleTime = bplApplyOffsetToDateTime(bplComputeExampleTime(segRef, tpStr, pastedData.preReference || false), { seconds: -(Number(pastedData.timepointOffsetSeconds) || 0) });
                     formDataStore[newKey] = pastedData;
                     if (!pasteHistory[targetSegVal]) { pasteHistory[targetSegVal] = []; }
                     pasteHistory[targetSegVal].push({ formKey: newKey, originalDays: cf.days, originalHours: cf.hours, originalMinutes: cf.minutes, originalSeconds: cf.seconds, originalStudyEvents: pastedData.studyEvents.map(function(ev) { return { value: ev.value, text: ev.text }; }) });
@@ -9210,10 +9524,15 @@
             function addConfigInput(label, prop, type, max) {
                 var wrap = document.createElement("label"); wrap.style.cssText = "display:flex;flex-direction:column;gap:3px;margin:8px 0;color:#aaa;font-size:11px;";
                 wrap.appendChild(document.createTextNode(label));
-                var input = document.createElement("input"); input.type = type || "text"; input.value = String(sourceData[prop] || (type === "number" ? 0 : ""));
+                var input = document.createElement("input"); input.type = type || "text"; input.value = prop === "timepointOffsetSeconds" && !sourceData.timepointOffsetKnown ? "" : String(sourceData[prop] || (type === "number" ? 0 : ""));
                 if (max !== undefined) input.max = String(max);
                 input.style.cssText = "padding:6px;border:1px solid #444;border-radius:4px;background:#222;color:#fff;font-size:12px;box-sizing:border-box;";
-                input.addEventListener("input", function() { sourceData[prop] = type === "number" ? (parseInt(input.value, 10) || 0) : input.value.trim(); });
+                input.addEventListener("input", function() {
+                    sourceData[prop] = type === "number" ? (parseInt(input.value, 10) || 0) : input.value.trim();
+                    if (prop === "preWindow") sourceData.preWindowTouched = true;
+                    if (prop === "postWindow") sourceData.postWindowTouched = true;
+                    if (prop === "timepointOffsetSeconds") sourceData.timepointOffsetTouched = true;
+                });
                 wrap.appendChild(input); right.appendChild(wrap);
             }
             addConfigCheckbox("Hidden?", sourceData.hidden, "hidden");
@@ -9221,6 +9540,7 @@
             addConfigCheckbox("Enforce Data Collection Order", sourceData.enforce, "enforce");
             addConfigInput("Pre-Window", "preWindow", "text");
             addConfigInput("Post-Window", "postWindow", "text");
+            addConfigInput("Timepoint Offset (seconds)", "timepointOffsetSeconds", "number");
             addConfigCheckbox("Reference Activity", sourceData.refActivity, "refActivity");
             addConfigCheckbox("Pre-Reference?", sourceData.preReference, "preReference");
             addConfigInput("Days", "days", "number", 200);
@@ -9239,14 +9559,29 @@
                     var d = formDataStore[target.key] || getDefaultFormData();
                     d.days = sourceData.days || 0; d.hours = sourceData.hours || 0; d.minutes = sourceData.minutes || 0; d.seconds = sourceData.seconds || 0;
                     d.hidden = !!sourceData.hidden; d.mandatory = sourceData.mandatory !== false; d.enforce = !!sourceData.enforce;
-                    d.preWindow = sourceData.preWindow || ""; d.postWindow = sourceData.postWindow || ""; d.refActivity = !!sourceData.refActivity; d.preReference = !!sourceData.preReference;
+                    if (sourceData.preWindowTouched || (sourceData.preWindow && String(sourceData.preWindow).trim())) {
+                        d.preWindow = sourceData.preWindow || "";
+                        d.preWindowTouched = true;
+                    }
+                    if (sourceData.postWindowTouched || (sourceData.postWindow && String(sourceData.postWindow).trim())) {
+                        d.postWindow = sourceData.postWindow || "";
+                        d.postWindowTouched = true;
+                    }
+                    if (sourceData.timepointOffsetTouched || sourceData.timepointOffsetKnown) {
+                        d.timepointOffsetSeconds = Number(sourceData.timepointOffsetSeconds) || 0;
+                        d.timepointOffsetKnown = true;
+                        d.timepointOffsetTouched = !!sourceData.timepointOffsetTouched;
+                    }
+                    d.refActivity = !!sourceData.refActivity; d.preReference = !!sourceData.preReference;
                     var targetSegVal = target.key.split("|")[0];
                     var targetRefTime = getSegmentRefDateTime(targetSegVal);
                     if ((!targetRefTime || targetRefTime === "N/A") && !d.refActivity) targetRefTime = getReferenceActivityExampleTime(targetSegVal, target.key);
                     if ((!targetRefTime || targetRefTime === "N/A") && d.segmentRefDateTime && d.segmentRefDateTime !== "N/A") targetRefTime = d.segmentRefDateTime;
                     d.segmentRefDateTime = targetRefTime || "N/A";
                     var recalculatedExampleTime = bplComputeExampleTime(d.segmentRefDateTime, bplFormatTimePoint(d.days, d.hours, d.minutes, d.seconds, d.preReference), d.preReference);
-                    if (recalculatedExampleTime && recalculatedExampleTime !== "N/A") d.exampleTime = recalculatedExampleTime;
+                    if (recalculatedExampleTime && recalculatedExampleTime !== "N/A") {
+                        d.exampleTime = bplApplyOffsetToDateTime(recalculatedExampleTime, { seconds: -(Number(d.timepointOffsetSeconds) || 0) });
+                    }
                     else if (!d.exampleTime || d.exampleTime === "N/A") d.exampleTime = "N/A";
                     if (!d.exampleTime || d.exampleTime === "N/A") d.exampleTime = formDataStore[target.key] && formDataStore[target.key].exampleTime || "N/A";
                     if (d.autoPopulated) d.modified = true;
@@ -9287,6 +9622,7 @@
             var enforceEl = document.getElementById("bplEnforce");
             var preWindowEl = document.getElementById("bplPreWindow");
             var postWindowEl = document.getElementById("bplPostWindow");
+            var timepointOffsetEl = document.getElementById("bplTimepointOffsetSeconds");
             var refActivityEl = document.getElementById("bplRefActivity");
             var preReferenceEl = document.getElementById("bplPreReference");
             var prevDays = data.days || 0;
@@ -9294,6 +9630,7 @@
             var prevMinutes = data.minutes || 0;
             var prevSeconds = data.seconds || 0;
             var prevPreReference = data.preReference || false;
+            var previousTimepointOffsetSeconds = data.timepointOffsetSeconds;
             var previousExampleTime = data.exampleTime || "";
             if (daysEl) {
                 data.days = parseInt(daysEl.value) || 0;
@@ -9318,9 +9655,27 @@
             }
             if (preWindowEl) {
                 data.preWindow = preWindowEl.value.trim();
+                data.preWindowTouched = data.preWindowTouched || preWindowEl.dataset.bplTouched === "true";
             }
             if (postWindowEl) {
                 data.postWindow = postWindowEl.value.trim();
+                data.postWindowTouched = data.postWindowTouched || postWindowEl.dataset.bplTouched === "true";
+            }
+            if (timepointOffsetEl) {
+                var offsetRaw = String(timepointOffsetEl.value || "").trim();
+                data.timepointOffsetTouched = data.timepointOffsetTouched || timepointOffsetEl.dataset.bplTouched === "true";
+                data.timepointOffsetInvalid = false;
+                if (!offsetRaw) {
+                    if (data.timepointOffsetTouched) {
+                        data.timepointOffsetSeconds = 0;
+                        data.timepointOffsetKnown = true;
+                    }
+                } else if (/^[+-]?\d+$/.test(offsetRaw) && Math.abs(Number(offsetRaw)) <= 9007199254740991) {
+                    data.timepointOffsetSeconds = Number(offsetRaw);
+                    data.timepointOffsetKnown = true;
+                } else {
+                    data.timepointOffsetInvalid = true;
+                }
             }
             if (refActivityEl) {
                 data.refActivity = refActivityEl.checked;
@@ -9337,7 +9692,8 @@
                 (data.hours || 0) !== prevHours ||
                 (data.minutes || 0) !== prevMinutes ||
                 (data.seconds || 0) !== prevSeconds ||
-                (data.preReference || false) !== prevPreReference
+                (data.preReference || false) !== prevPreReference ||
+                (data.timepointOffsetSeconds || 0) !== (previousTimepointOffsetSeconds || 0)
             );
             if (timeInputsChanged || !previousExampleTime || previousExampleTime === "N/A") {
                 var oldTpStr = bplFormatTimePoint(prevDays, prevHours, prevMinutes, prevSeconds, prevPreReference);
@@ -9354,8 +9710,15 @@
                     }
                 }
                 var computedExampleTime = bplComputeExampleTime(computeRefDateTime || "N/A", tpStr, data.preReference || false);
+                var previousOffsetSeconds = Number(previousTimepointOffsetSeconds) || 0;
+                var currentOffsetSeconds = Number(data.timepointOffsetSeconds) || 0;
                 if ((!computedExampleTime || computedExampleTime === "N/A") && previousExampleTime && previousExampleTime !== "N/A") {
                     computedExampleTime = bplComputeExampleTimeFromPrevious(previousExampleTime, oldTpStr, tpStr, prevPreReference, data.preReference || false);
+                    if (computedExampleTime && computedExampleTime !== "N/A") {
+                        computedExampleTime = bplApplyOffsetToDateTime(computedExampleTime, { seconds: previousOffsetSeconds - currentOffsetSeconds });
+                    }
+                } else if (computedExampleTime && computedExampleTime !== "N/A" && currentOffsetSeconds !== 0) {
+                    computedExampleTime = bplApplyOffsetToDateTime(computedExampleTime, { seconds: -currentOffsetSeconds });
                 }
                 if (!computedExampleTime || computedExampleTime === "N/A") {
                     computedExampleTime = previousExampleTime || "N/A";
@@ -9375,6 +9738,7 @@
                     enforce: !!data.enforce,
                     preWindow: data.preWindow || "",
                     postWindow: data.postWindow || "",
+                    timepointOffsetSeconds: data.timepointOffsetSeconds === null ? null : (data.timepointOffsetSeconds || 0),
                     refActivity: !!data.refActivity,
                     preReference: !!data.preReference,
                     studyEventText: (data.studyEvents && data.studyEvents.length > 0) ? (data.studyEvents[0].text || "") : "",
@@ -9396,6 +9760,10 @@
                     !!data.enforce !== !!orig.enforce ||
                     (data.preWindow || "") !== (orig.preWindow || "") ||
                     (data.postWindow || "") !== (orig.postWindow || "") ||
+                    !!data.preWindowTouched ||
+                    !!data.postWindowTouched ||
+                    !!data.timepointOffsetTouched ||
+                    (data.timepointOffsetSeconds === null ? null : (data.timepointOffsetSeconds || 0)) !== (orig.timepointOffsetSeconds === null ? null : (orig.timepointOffsetSeconds || 0)) ||
                     !!data.refActivity !== !!orig.refActivity ||
                     !!data.preReference !== !!orig.preReference ||
                     currentEvText !== originalEvText
@@ -9452,6 +9820,7 @@
                     enforce: !!data.enforce,
                     preWindow: data.preWindow || "",
                     postWindow: data.postWindow || "",
+                    timepointOffsetSeconds: data.timepointOffsetSeconds === null ? null : (data.timepointOffsetSeconds || 0),
                     refActivity: !!data.refActivity,
                     preReference: !!data.preReference,
                     studyEventText: (data.studyEvents && data.studyEvents.length > 0) ? (data.studyEvents[0].text || "") : "",
@@ -9473,6 +9842,10 @@
                     !!data.enforce !== !!orig.enforce ||
                     (data.preWindow || "") !== (orig.preWindow || "") ||
                     (data.postWindow || "") !== (orig.postWindow || "") ||
+                    !!data.preWindowTouched ||
+                    !!data.postWindowTouched ||
+                    !!data.timepointOffsetTouched ||
+                    (data.timepointOffsetSeconds === null ? null : (data.timepointOffsetSeconds || 0)) !== (orig.timepointOffsetSeconds === null ? null : (orig.timepointOffsetSeconds || 0)) ||
                     !!data.refActivity !== !!orig.refActivity ||
                     !!data.preReference !== !!orig.preReference ||
                     currentEvText !== originalEvText
@@ -9485,6 +9858,9 @@
             if (!inputVal) return { ok: false, message: "Enter a time calculation first." };
             if (!key || !data) return { ok: false, message: "No form row selected." };
             if (data.refActivity) return { ok: false, message: "Cannot apply time calculation to the reference activity itself." };
+            if (data.timepointOffsetKnown === false && !data.timepointOffsetTouched) {
+                return { ok: false, message: "Set a Timepoint Offset before recalculating this form because its offset could not be derived from the Reference Activity." };
+            }
             var keyParts = key.split("|");
             var refDateTimeStr = data.segmentRefDateTime;
             if (!refDateTimeStr || refDateTimeStr === "N/A") {
@@ -9539,7 +9915,10 @@
             data.segmentRefDateTime = refDateTimeStr;
             data.timepointDisplay = "";
             data.timepointCleaned = bplFormatTimePoint(data.days || 0, data.hours || 0, data.minutes || 0, data.seconds || 0, data.preReference || false);
-            data.exampleTime = bplComputeExampleTime(refDateTimeStr, data.timepointCleaned, data.preReference || false);
+            data.exampleTime = bplApplyOffsetToDateTime(
+                bplComputeExampleTime(refDateTimeStr, data.timepointCleaned, data.preReference || false),
+                { seconds: -(Number(data.timepointOffsetSeconds) || 0) }
+            );
             bplMarkAutoPopulatedModified(key, data);
             formDataStore[key] = data;
             log("BPL: applied time calculation '" + inputVal + "' to form " + key + " -> " + data.timepointCleaned);
@@ -9606,8 +9985,10 @@
             var input = document.createElement("input");
             input.type = "text";
             input.id = id;
+            input.dataset.bplTouched = "false";
             input.style.cssText = "padding:6px;border-radius:4px;border:1px solid #444;background:#222;color:#fff;width:100%;font-size:12px;box-sizing:border-box;";
             input.addEventListener("input", function() {
+                input.dataset.bplTouched = "true";
                 saveFormDataFromPanel(selectedFormKey);
                 renderCenterPanel(centerSearch.value);
                 runAutoValidation();
@@ -9691,6 +10072,37 @@
             timeBody.appendChild(saveWindowsRow);
             timeBody.appendChild(createBPLTextInput("Pre-Window", "bplPreWindow"));
             timeBody.appendChild(createBPLTextInput("Post-Window", "bplPostWindow"));
+            var preWindowInput = document.getElementById("bplPreWindow");
+            var postWindowInput = document.getElementById("bplPostWindow");
+            if (preWindowInput) preWindowInput.dataset.bplTouched = data.preWindowTouched ? "true" : "false";
+            if (postWindowInput) postWindowInput.dataset.bplTouched = data.postWindowTouched ? "true" : "false";
+            var timepointOffsetWrap = document.createElement("label");
+            timepointOffsetWrap.style.cssText = "display:flex;flex-direction:column;gap:3px;margin:8px 0;color:#aaa;font-size:11px;";
+            var timepointOffsetLabel = document.createElement("span");
+            timepointOffsetLabel.textContent = "Timepoint Offset";
+            timepointOffsetWrap.appendChild(timepointOffsetLabel);
+            var timepointOffsetInput = document.createElement("input");
+            timepointOffsetInput.type = "number";
+            timepointOffsetInput.step = "1";
+            timepointOffsetInput.id = "bplTimepointOffsetSeconds";
+            timepointOffsetInput.value = data.timepointOffsetSeconds === null || typeof data.timepointOffsetSeconds === "undefined" ? "" : String(data.timepointOffsetSeconds);
+            timepointOffsetInput.title = "Stored in seconds; 86400 seconds equals 24 hours.";
+            timepointOffsetInput.style.cssText = "padding:6px;border:1px solid #444;border-radius:4px;background:#222;color:#fff;font-size:12px;box-sizing:border-box;";
+            timepointOffsetInput.addEventListener("input", function() {
+                timepointOffsetInput.dataset.bplTouched = "true";
+                saveFormDataFromPanel(selectedFormKey);
+                renderCenterPanel(centerSearch.value);
+                runAutoValidation();
+            });
+            timepointOffsetInput.dataset.bplTouched = data.timepointOffsetTouched ? "true" : "false";
+            timepointOffsetWrap.appendChild(timepointOffsetInput);
+            var timepointOffsetHint = document.createElement("span");
+            timepointOffsetHint.style.cssText = "font-size:10px;color:#888;line-height:1.3;";
+            timepointOffsetHint.textContent = data.timepointOffsetKnown
+                ? "Seconds; current offset: " + bplFormatTimepointOffsetDuration(data.timepointOffsetSeconds || 0) + " (" + String(data.timepointOffsetSeconds || 0) + " seconds)."
+                : "Could not derive from the Reference Activity; leave blank to preserve the existing value.";
+            timepointOffsetWrap.appendChild(timepointOffsetHint);
+            timeBody.appendChild(timepointOffsetWrap);
             timeBody.appendChild(createBPLCheckbox("Reference Activity", "bplRefActivity", data.refActivity));
             timeBody.appendChild(createBPLCheckbox("Pre-Reference?", "bplPreReference", data.preReference));
             timeBody.appendChild(createBPLTimeInput("Days", "bplDays", 200));
@@ -9970,6 +10382,48 @@
             }
         }
 
+        function bplIsNavigableInlineTimeInput(input) {
+            if (!input || input.disabled || !input.dataset || !input.dataset.bplTimeFormKey) return false;
+            if (input.getClientRects && input.getClientRects().length === 0) return false;
+            return true;
+        }
+
+        function bplFindInlineTimeInput(formKey) {
+            var inputs = centerBody.querySelectorAll(".bpl-apply-time-inline-input");
+            for (var i = 0; i < inputs.length; i++) {
+                if (inputs[i].dataset.bplTimeFormKey === formKey) return inputs[i];
+            }
+            return null;
+        }
+
+        function bplGetAdjacentInlineTimeFormKey(currentInput, direction) {
+            var inputs = centerBody.querySelectorAll(".bpl-apply-time-inline-input");
+            var currentIndex = -1;
+            for (var i = 0; i < inputs.length; i++) {
+                if (inputs[i] === currentInput) {
+                    currentIndex = i;
+                    break;
+                }
+            }
+            if (!inputs.length) return null;
+            direction = direction < 0 ? -1 : 1;
+            if (currentIndex < 0) currentIndex = direction < 0 ? 0 : inputs.length - 1;
+            for (var step = 1; step <= inputs.length; step++) {
+                var candidateIndex = (currentIndex + direction * step + inputs.length) % inputs.length;
+                if (bplIsNavigableInlineTimeInput(inputs[candidateIndex])) {
+                    return inputs[candidateIndex].dataset.bplTimeFormKey;
+                }
+            }
+            return null;
+        }
+
+        function bplFocusInlineTimeForm(formKey) {
+            var target = bplFindInlineTimeInput(formKey);
+            if (!bplIsNavigableInlineTimeInput(target)) return false;
+            target.focus();
+            return true;
+        }
+
         function renderCenterPanel(filter, options) {
             options = options || {};
             if (!options.skipPanelSave) {
@@ -10080,6 +10534,7 @@
                                 enforce: d.enforce || false,
                                 preWindow: d.preWindow || "",
                                 postWindow: d.postWindow || "",
+                                timepointOffsetSeconds: d.timepointOffsetSeconds === null ? 0 : (Number(d.timepointOffsetSeconds) || 0),
                                 refActivity: d.refActivity || false,
                                 preReference: d.preReference || false
                             });
@@ -10189,6 +10644,116 @@
                         bplShowDeleteAllConfirm(segLabel.textContent, newCount, existingCount, applyDeleteAll);
                     };
                 })(seg.value));
+                var pasteSEBtn = document.createElement("button");
+                pasteSEBtn.textContent = "Paste SE";
+                pasteSEBtn.title = "Replace every form's study events in this segment with the copied Study Events list item";
+                pasteSEBtn.style.cssText = "padding:3px 8px;border-radius:4px;border:1px solid #287a55;background:#183a2c;color:#a8f0c6;font-size:11px;font-weight:600;cursor:pointer;";
+                pasteSEBtn.dataset.segmentValue = seg.value;
+                pasteSEBtn.addEventListener("click", (function(segVal, segText) {
+                    return function(e) {
+                        e.stopPropagation();
+                        if (!copiedStudyEventFromList || !copiedStudyEvent || copiedStudyEvent.value === null || typeof copiedStudyEvent.value === "undefined" || !copiedStudyEvent.text) {
+                            alert("Copy one study event from the Study Events list before using Paste SE.");
+                            return;
+                        }
+                        var forms = segmentFormMap[segVal] || [];
+                        if (forms.length === 0) {
+                            showCopyToast("This segment has no forms to update", e);
+                            return;
+                        }
+                        var eventToPaste = { value: copiedStudyEvent.value, text: copiedStudyEvent.text };
+                        var plannedUpdates = [];
+                        var seenFormKeys = [];
+                        for (var si2 = 0; si2 < forms.length; si2++) {
+                            var formKey = getFormDataKey(segVal, forms[si2].value, forms[si2].index);
+                            if (seenFormKeys.indexOf(formKey) !== -1) continue;
+                            seenFormKeys.push(formKey);
+                            var currentData = formDataStore[formKey] || getDefaultFormData();
+                            var currentEvents = Array.isArray(currentData.studyEvents) ? currentData.studyEvents : [];
+                            if (bplStudyEventsEqual(currentEvents, [eventToPaste])) continue;
+                            var nextData = Object.assign({}, currentData);
+                            nextData.studyEvents = [{ value: eventToPaste.value, text: eventToPaste.text }];
+                            var isAutoPopulated = !!(forms[si2].autoPopulated || currentData.autoPopulated);
+                            if (isAutoPopulated) nextData.modified = true;
+                            plannedUpdates.push({
+                                formKey: formKey,
+                                beforeStudyEvents: bplCloneStudyEvents(currentEvents),
+                                beforeHadStudyEvents: Object.prototype.hasOwnProperty.call(currentData, "studyEvents"),
+                                beforeHadModified: Object.prototype.hasOwnProperty.call(currentData, "modified"),
+                                beforeModified: currentData.modified,
+                                nonEventFingerprint: bplGetNonStudyEventFingerprint(nextData),
+                                nextData: nextData
+                            });
+                        }
+                        if (!window.confirm("Replace all study events in every form in segment \"" + segText + "\" with \"" + eventToPaste.text + "\"? This will replace each form's current study events.")) {
+                            return;
+                        }
+                        if (plannedUpdates.length === 0) {
+                            showCopyToast("All forms in this segment already use that study event", e);
+                            return;
+                        }
+                        for (var ui2 = 0; ui2 < plannedUpdates.length; ui2++) {
+                            formDataStore[plannedUpdates[ui2].formKey] = plannedUpdates[ui2].nextData;
+                        }
+                        if (!pasteSEHistory[segVal]) pasteSEHistory[segVal] = [];
+                        pasteSEHistory[segVal].push({
+                            event: eventToPaste,
+                            items: plannedUpdates
+                        });
+                        saveSession();
+                        log("BPL: Paste SE applied " + eventToPaste.text + " to " + plannedUpdates.length + " form(s) in segment " + segVal);
+                        showCopyToast("Replaced study events in " + plannedUpdates.length + " form(s)", e);
+                        renderCenterPanel(centerSearch.value);
+                        runAutoValidation();
+                    };
+                })(seg.value, seg.text));
+                var undoSEBtn = document.createElement("button");
+                undoSEBtn.textContent = "\u21A9 Undo SE";
+                undoSEBtn.title = "Undo the most recent Paste SE operation in this segment";
+                undoSEBtn.style.cssText = "padding:3px 8px;border-radius:4px;border:1px solid #555;background:#333;color:#fff;font-size:11px;cursor:pointer;";
+                undoSEBtn.dataset.segmentValue = seg.value;
+                undoSEBtn.addEventListener("click", (function(segVal) {
+                    return function(e) {
+                        e.stopPropagation();
+                        var history = pasteSEHistory[segVal];
+                        if (!history || history.length === 0) {
+                            showCopyToast("Nothing to undo for Paste SE", e);
+                            return;
+                        }
+                        var operation = history.pop();
+                        var restoredCount = 0;
+                        var skippedCount = 0;
+                        for (var hi2 = 0; hi2 < operation.items.length; hi2++) {
+                            var item = operation.items[hi2];
+                            var currentData = formDataStore[item.formKey];
+                            if (!currentData || !bplStudyEventsEqual(currentData.studyEvents, [operation.event])) {
+                                skippedCount++;
+                                continue;
+                            }
+                            if (item.beforeHadStudyEvents) {
+                                currentData.studyEvents = bplCloneStudyEvents(item.beforeStudyEvents);
+                            } else {
+                                delete currentData.studyEvents;
+                            }
+                            if (item.nonEventFingerprint !== null && bplGetNonStudyEventFingerprint(currentData) === item.nonEventFingerprint) {
+                                if (item.beforeHadModified) {
+                                    currentData.modified = item.beforeModified;
+                                } else {
+                                    delete currentData.modified;
+                                }
+                            }
+                            formDataStore[item.formKey] = currentData;
+                            restoredCount++;
+                        }
+                        if (restoredCount > 0) {
+                            saveSession();
+                            renderCenterPanel(centerSearch.value);
+                            runAutoValidation();
+                        }
+                        log("BPL: Undo SE in segment " + segVal + " - restored " + restoredCount + " form(s), skipped " + skippedCount + " changed or removed form(s)");
+                        showCopyToast("Restored " + restoredCount + " form(s)" + (skippedCount ? "; kept " + skippedCount + " changed or removed" : ""), e);
+                    };
+                })(seg.value));
                 var pasteAllBtn = document.createElement("button");
                 pasteAllBtn.textContent = "\u{1F4CB} Paste All";
                 pasteAllBtn.style.cssText = "padding:3px 8px;border-radius:4px;border:1px solid #555;background:#333;color:#fff;font-size:11px;cursor:pointer;";
@@ -10215,7 +10780,7 @@
                                 if (existingForms[ei].text === cf.formText) {
                                     var eKey = getFormDataKey(segVal, existingForms[ei].value, existingForms[ei].index);
                                     var eData = formDataStore[eKey] || getDefaultFormData();
-                                    if ((eData.days || 0) === cf.days && (eData.hours || 0) === cf.hours && (eData.minutes || 0) === cf.minutes && (eData.seconds || 0) === cf.seconds && (eData.preReference || false) === cf.preReference) {
+                                    if ((eData.days || 0) === cf.days && (eData.hours || 0) === cf.hours && (eData.minutes || 0) === cf.minutes && (eData.seconds || 0) === cf.seconds && (eData.preReference || false) === cf.preReference && (Number(eData.timepointOffsetSeconds) || 0) === (Number(cf.timepointOffsetSeconds) || 0)) {
                                         isDuplicate = true;
                                         break;
                                     }
@@ -10244,13 +10809,15 @@
                             pastedData.enforce = cf.enforce;
                             pastedData.preWindow = cf.preWindow;
                             pastedData.postWindow = cf.postWindow;
+                            pastedData.timepointOffsetSeconds = Number(cf.timepointOffsetSeconds) || 0;
+                            pastedData.timepointOffsetKnown = true;
                             pastedData.refActivity = cf.refActivity;
                             pastedData.preReference = cf.preReference;
                             pastedData.studyEvents = targetMajority ? [{ value: targetMajority.value, text: targetMajority.text }] : [];
                             var segRef = getSegmentRefDateTime(segVal);
                             pastedData.segmentRefDateTime = segRef;
                             var tpStr = bplFormatTimePoint(pastedData.days || 0, pastedData.hours || 0, pastedData.minutes || 0, pastedData.seconds || 0, false);
-                            pastedData.exampleTime = bplComputeExampleTime(segRef, tpStr, pastedData.preReference || false);
+                            pastedData.exampleTime = bplApplyOffsetToDateTime(bplComputeExampleTime(segRef, tpStr, pastedData.preReference || false), { seconds: -(Number(pastedData.timepointOffsetSeconds) || 0) });
                             formDataStore[newKey] = pastedData;
                             if (!pasteHistory[segVal]) { pasteHistory[segVal] = []; }
                             pasteHistory[segVal].push({ formKey: newKey, originalDays: cf.days, originalHours: cf.hours, originalMinutes: cf.minutes, originalSeconds: cf.seconds, originalStudyEvents: pastedData.studyEvents.map(function(ev) { return { value: ev.value, text: ev.text }; }) });
@@ -10321,6 +10888,8 @@
                         pastedData.enforce = copiedForm.enforce;
                         pastedData.preWindow = copiedForm.preWindow;
                         pastedData.postWindow = copiedForm.postWindow;
+                        pastedData.timepointOffsetSeconds = Number(copiedForm.timepointOffsetSeconds) || 0;
+                        pastedData.timepointOffsetKnown = true;
                         pastedData.refActivity = copiedForm.refActivity;
                         pastedData.preReference = copiedForm.preReference;
                         var targetMajority = getMajorityStudyEvent(segVal);
@@ -10328,7 +10897,7 @@
                         var segRef = getSegmentRefDateTime(segVal);
                         pastedData.segmentRefDateTime = segRef;
                         var tpStr = bplFormatTimePoint(pastedData.days || 0, pastedData.hours || 0, pastedData.minutes || 0, pastedData.seconds || 0, false);
-                        pastedData.exampleTime = bplComputeExampleTime(segRef, tpStr, pastedData.preReference || false);
+                        pastedData.exampleTime = bplApplyOffsetToDateTime(bplComputeExampleTime(segRef, tpStr, pastedData.preReference || false), { seconds: -(Number(pastedData.timepointOffsetSeconds) || 0) });
                         formDataStore[newKey] = pastedData;
                         if (!pasteHistory[segVal]) { pasteHistory[segVal] = []; }
                         pasteHistory[segVal].push({ formKey: newKey, originalDays: copiedForm.days, originalHours: copiedForm.hours, originalMinutes: copiedForm.minutes, originalSeconds: copiedForm.seconds, originalStudyEvents: pastedData.studyEvents.map(function(ev) { return { value: ev.value, text: ev.text }; }) });
@@ -10412,6 +10981,8 @@
                 segHeaderDiv.appendChild(undoBtn);
                 segHeaderDiv.appendChild(copyAllBtn);
                 segHeaderDiv.appendChild(deleteAllBtn);
+                segHeaderDiv.appendChild(pasteSEBtn);
+                segHeaderDiv.appendChild(undoSEBtn);
                 segHeaderDiv.appendChild(pasteAllBtn);
                 segHeaderDiv.appendChild(sortBtn);
                 segHeaderDiv.appendChild(collapseBtn);
@@ -10612,6 +11183,7 @@
                                     var d = formDataStore[fk];
                                     if (d && d.studyEvents && d.studyEvents.length > 0) {
                                         copiedStudyEvent = { value: d.studyEvents[0].value, text: d.studyEvents[0].text };
+                                        copiedStudyEventFromList = false;
                                         log("BPL: copied study event " + copiedStudyEvent.text + " from form " + fk);
                                         showCopyToast("Copied: " + copiedStudyEvent.text, e);
                                     }
@@ -10849,6 +11421,7 @@
                                     enforce: d.enforce || false,
                                     preWindow: d.preWindow || "",
                                     postWindow: d.postWindow || "",
+                                    timepointOffsetSeconds: d.timepointOffsetSeconds === null ? 0 : (Number(d.timepointOffsetSeconds) || 0),
                                     refActivity: d.refActivity || false,
                                     preReference: d.preReference || false
                                 };
@@ -10878,10 +11451,12 @@
                         inlineTimeWrap.style.cssText = "width:86px;min-width:86px;max-width:86px;display:block;flex:0 0 86px;";
                         var inlineTimeInput = document.createElement("input");
                         inlineTimeInput.type = "text";
+                        inlineTimeInput.className = "bpl-apply-time-inline-input";
+                        inlineTimeInput.dataset.bplTimeFormKey = fKey;
                         if (isArchivedForm) inlineTimeInput.disabled = true;
                         inlineTimeInput.placeholder = "HH:MM";
                         inlineTimeInput.setAttribute("aria-label", "Apply Time Calculation for " + fEntry.text);
-                        inlineTimeInput.title = "Enter minutes or HH:MM, then press Enter or leave the field to apply.";
+                        inlineTimeInput.title = "Enter minutes or HH:MM. Tab applies and focuses the next HH:MM field; Shift+Tab focuses the previous field. Navigation wraps at the ends.";
                         inlineTimeInput.style.cssText = "width:100%;height:24px;padding:2px 6px;border-radius:4px;border:1px solid #555;background:#191919;color:#fff;font-size:11px;box-sizing:border-box;outline:none;";
                         if (isArchivedForm) {
                             inlineTimeInput.style.setProperty("background", "#191919", "important");
@@ -10894,34 +11469,46 @@
                         var applyInlineTimeValue = (function(fk, input) {
                             return function(e, keepFocus) {
                                 var rawInput = input.value;
-                                if (!String(rawInput || "").trim()) return;
+                                if (!String(rawInput || "").trim()) return false;
                                 var d = formDataStore[fk] || getDefaultFormData();
                                 var result = bplApplyTimeCalculationToData(fk, d, rawInput);
                                 if (!result.ok) {
                                     showCopyToast(result.message, e);
                                     if (keepFocus) input.focus();
-                                    return;
+                                    return false;
                                 }
                                 input.value = "";
                                 renderCenterPanel(centerSearch.value, { skipPanelSave: selectedFormKey === fk });
                                 bplRefreshSelectedTimePanel();
                                 runAutoValidation();
                                 showCopyToast(result.message, e);
+                                return true;
                             };
                         })(fKey, inlineTimeInput);
                         inlineTimeInput.addEventListener("change", function(e) {
                             e.stopPropagation();
                             applyInlineTimeValue(e, false);
                         });
-                        inlineTimeInput.addEventListener("keydown", (function(applyFn) {
+                        inlineTimeInput.addEventListener("keydown", (function(applyFn, input) {
                             return function(e) {
                                 e.stopPropagation();
                                 if (e.key === "Enter") {
                                     e.preventDefault();
                                     applyFn(e, true);
+                                    return;
                                 }
+                                if (e.key !== "Tab" || e.ctrlKey || e.altKey || e.metaKey) return;
+
+                                var nextFormKey = bplGetAdjacentInlineTimeFormKey(input, e.shiftKey ? -1 : 1);
+                                e.preventDefault();
+                                if (!nextFormKey) {
+                                    input.focus();
+                                    return;
+                                }
+                                if (String(input.value || "").trim() && !applyFn(e, true)) return;
+                                bplFocusInlineTimeForm(nextFormKey);
                             };
-                        })(applyInlineTimeValue));
+                        })(applyInlineTimeValue, inlineTimeInput));
                         inlineTimeWrap.appendChild(inlineTimeInput);
                         var iconsStr = bplBuildStatusIcons(fData2);
                         var iconsLabel = document.createElement("span");
@@ -11105,7 +11692,9 @@
             copiedAllForms = null;
             copiedAllSourceSegment = null;
             copiedStudyEvent = null;
+            copiedStudyEventFromList = false;
             pasteHistory = {};
+            pasteSEHistory = {};
             clearBPLSessionStateWithBackup();
             renderCenterPanel(centerSearch.value);
             renderTimePanel({}, null);
@@ -11306,6 +11895,12 @@
                         existingData.timepointRaw = saItem.timepointRaw || existingData.timepointRaw || "";
                         existingData.timepointCleaned = saItem.timepointCleaned || existingData.timepointCleaned || "";
                         existingData.timepointDisplay = saItem.timepointDisplay || existingData.timepointDisplay || "";
+                        if (typeof existingData.preWindowTouched === "undefined") existingData.preWindowTouched = !!(existingData.preWindow && String(existingData.preWindow).trim());
+                        if (typeof existingData.postWindowTouched === "undefined") existingData.postWindowTouched = !!(existingData.postWindow && String(existingData.postWindow).trim());
+                        if (!existingData.timepointOffsetTouched && !existingData.modified) {
+                            existingData.timepointOffsetSeconds = saItem.timepointOffsetKnown ? saItem.timepointOffsetSeconds : null;
+                            existingData.timepointOffsetKnown = !!saItem.timepointOffsetKnown;
+                        }
                         if (!existingData.modified && saItem.exampleTime) {
                             existingData.exampleTime = saItem.exampleTime;
                         } else if ((!existingData.exampleTime || existingData.exampleTime === "N/A") && saItem.exampleTime) {
@@ -11374,6 +11969,12 @@
                         tpSeconds = parseInt(tpParts[2]) || 0;
                     }
                 }
+                var adjustedTimepoint = bplSubtractTimepointOffsetFromParts(tpDays, tpHours, tpMinutes, tpSeconds, saItem.preReference, saItem.timepointOffsetSeconds, saItem.timepointOffsetKnown);
+                tpDays = adjustedTimepoint.days;
+                tpHours = adjustedTimepoint.hours;
+                tpMinutes = adjustedTimepoint.minutes;
+                tpSeconds = adjustedTimepoint.seconds;
+                var effectivePreReference = adjustedTimepoint.preReference;
 
                 var newKey = getFormDataKey(matchedSegVal, matchedFormVal || saItem.form, newIndex);
                 formDataStore[newKey] = {
@@ -11384,10 +11985,16 @@
                     hidden: saItem.hidden || false,
                     mandatory: true,
                     enforce: false,
-                    preWindow: "",
-                    postWindow: "",
+                    preWindow: null,
+                    postWindow: null,
+                    preWindowTouched: false,
+                    postWindowTouched: false,
+                    timepointOffsetSeconds: saItem.timepointOffsetKnown ? saItem.timepointOffsetSeconds : null,
+                    timepointOffsetKnown: !!saItem.timepointOffsetKnown,
+                    timepointOffsetTouched: false,
+                    timepointOffsetInvalid: false,
                     refActivity: saItem.refActivity || false,
-                    preReference: saItem.preReference || false,
+                    preReference: effectivePreReference,
                     studyEvents: [{
                         value: matchedEvVal || saItem.studyEvent,
                         text: matchedEvText
@@ -11406,10 +12013,11 @@
                         hidden: saItem.hidden || false,
                         mandatory: true,
                         enforce: false,
-                        preWindow: "",
-                        postWindow: "",
+                        preWindow: null,
+                        postWindow: null,
+                        timepointOffsetSeconds: saItem.timepointOffsetKnown ? saItem.timepointOffsetSeconds : null,
                         refActivity: saItem.refActivity || false,
-                        preReference: saItem.preReference || false,
+                        preReference: effectivePreReference,
                         studyEventText: matchedEvText,
                         studyEventValue: matchedEvVal || saItem.studyEvent || ""
                     },
@@ -11417,7 +12025,7 @@
                     timepointCleaned: saItem.timepointCleaned || "",
                     timepointDisplay: saItem.timepointDisplay || "",
                     segmentRefDateTime: segRefDateTime,
-                    exampleTime: saItem.exampleTime || bplComputeExampleTime(segRefDateTime, saItem.timepointCleaned || "", saItem.preReference || false)
+                    exampleTime: saItem.exampleTime || (saItem.isRandomizationPlan ? "N/A" : bplComputeExampleTime(segRefDateTime, saItem.timepointCleaned || "", saItem.preReference || false))
                 };
                 addedCount++;
             }
@@ -11647,8 +12255,9 @@
                             hidden: fd.hidden,
                             mandatory: fd.mandatory,
                             enforce: fd.enforce,
-                            preWindow: fd.preWindow || "",
-                            postWindow: fd.postWindow || "",
+                            preWindow: (fd.preWindowTouched || (fd.preWindow !== null && typeof fd.preWindow !== "undefined" && String(fd.preWindow).trim() !== "")) ? String(fd.preWindow || "") : null,
+                            postWindow: (fd.postWindowTouched || (fd.postWindow !== null && typeof fd.postWindow !== "undefined" && String(fd.postWindow).trim() !== "")) ? String(fd.postWindow || "") : null,
+                            timepointOffsetSeconds: fd.timepointOffsetTouched || fd.timepointOffsetKnown ? fd.timepointOffsetSeconds : null,
                             refActivity: fd.refActivity,
                             preReference: fd.preReference,
                             editHref: fd.editHref || "",
@@ -11694,6 +12303,7 @@
                             enforce: fd.enforce,
                             preWindow: fd.preWindow,
                             postWindow: fd.postWindow,
+                            timepointOffsetSeconds: fd.timepointOffsetTouched || fd.timepointOffsetKnown ? fd.timepointOffsetSeconds : 0,
                             refActivity: fd.refActivity,
                             preReference: fd.preReference,
                             label: labelStr,
@@ -12100,6 +12710,7 @@
         stopBtn.textContent = "Stop";
         stopBtn.style.cssText = "padding:10px 24px;border-radius:6px;border:none;background:#dc3545;color:#fff;font-weight:600;cursor:pointer;";
         var retryHandler = null;
+        var continueHandler = null;
         var retryRequestActive = false;
         retryBtn.addEventListener("click", function(e) {
             e.preventDefault();
@@ -12133,7 +12744,27 @@
                 retryBtn.style.display = "inline-flex";
             }
         });
-        stopBtn.addEventListener("click", function() {
+        stopBtn.addEventListener("click", function(e) {
+            e.preventDefault();
+            e.stopPropagation();
+            if (continueHandler) {
+                if (retryRequestActive) return;
+                var handler = continueHandler;
+                continueHandler = null;
+                try {
+                    handler();
+                } catch (err) {
+                    continueHandler = handler;
+                    stopBtn.disabled = false;
+                    log("PLAP Builder: could not continue after update failures - " + String(err && err.message ? err.message : err));
+                    statusDiv.textContent = "Could not continue. Review the message and try again.";
+                    return;
+                }
+                retryHandler = null;
+                retryBtn.disabled = true;
+                stopBtn.disabled = true;
+                return;
+            }
             BPL_CANCELLED = true;
             log("BPL: stopped by user (Stop button)");
 
@@ -12199,17 +12830,30 @@
             },
             setRetry: function(handler) {
                 retryHandler = typeof handler === "function" ? handler : null;
+                continueHandler = null;
                 var retryCount = bplGetRetryableItemIndices(mappedItems).length;
                 retryBtn.textContent = "Retry Failed + Pending (" + retryCount + ")";
                 retryBtn.style.display = retryHandler && retryCount ? "inline-flex" : "none";
                 retryBtn.disabled = !retryHandler || retryCount === 0;
             },
+            setUpdateDecision: function(retry, proceed, failedCount) {
+                retryHandler = typeof retry === "function" ? retry : null;
+                continueHandler = typeof proceed === "function" ? proceed : null;
+                retryBtn.textContent = "Retry Failed (" + failedCount + ")";
+                retryBtn.style.display = retryHandler ? "inline-flex" : "none";
+                retryBtn.disabled = !retryHandler;
+                stopBtn.textContent = "Continue";
+                stopBtn.style.background = "#287a46";
+                stopBtn.disabled = !continueHandler;
+            },
             setRunning: function(statusText) {
                 retryHandler = null;
+                continueHandler = null;
                 retryBtn.style.display = "none";
                 retryBtn.disabled = true;
                 stopBtn.textContent = "Stop";
                 stopBtn.style.background = "#dc3545";
+                stopBtn.disabled = false;
                 loadingDiv.textContent = "Running.";
                 loadingDiv.style.color = "#9df";
                 startTime = Date.now();
@@ -12220,23 +12864,29 @@
             setComplete: function() {
                 stopLoadingInterval();
                 retryHandler = null;
+                continueHandler = null;
                 retryBtn.style.display = "none";
+                retryBtn.disabled = true;
                 var elapsed = Math.floor((Date.now() - startTime) / 1000);
                 durationDiv.textContent = "Total Duration: " + elapsed + "s";
                 loadingDiv.textContent = "Done!";
                 loadingDiv.style.color = "#4f4";
                 stopBtn.textContent = "Close";
                 stopBtn.style.background = "#28a745";
+                stopBtn.disabled = false;
                 updateSummary();
             },
             setStopped: function() {
                 stopLoadingInterval();
+                retryHandler = null;
+                continueHandler = null;
                 var elapsed = Math.floor((Date.now() - startTime) / 1000);
                 durationDiv.textContent = "Stopped after " + elapsed + "s";
                 loadingDiv.textContent = "Stopped";
                 loadingDiv.style.color = "#f66";
                 stopBtn.textContent = "Close";
                 stopBtn.style.background = "#666";
+                stopBtn.disabled = false;
                 updateSummary();
             }
         };
@@ -12485,9 +13135,52 @@
         else bplExecutePendingArchive();
     }
 
+    function bplSetFormOffsetSeconds(seconds) {
+        if (seconds === null || typeof seconds === "undefined") return { ok: true, skipped: true };
+        var numeric = Number(seconds);
+        if (!isFinite(numeric) || Math.floor(numeric) !== numeric || Math.abs(numeric) > 9007199254740991) {
+            return { ok: false, message: "Timepoint Offset must be a whole number of seconds." };
+        }
+        var input = document.getElementById("formOffsetSeconds");
+        if (!input) {
+            return numeric === 0
+                ? { ok: true, skipped: true }
+                : { ok: false, message: "The scheduled-activity modal has no Timepoint Offset control." };
+        }
+        if (input.disabled) {
+            return Number(input.value) === numeric
+                ? { ok: true, skipped: true }
+                : { ok: false, message: "The scheduled-activity Timepoint Offset control is disabled." };
+        }
+        input.value = String(numeric);
+        input.dispatchEvent(new Event("input", { bubbles: true }));
+        input.dispatchEvent(new Event("change", { bubbles: true }));
+        return Number(input.value) === numeric
+            ? { ok: true, skipped: false }
+            : { ok: false, message: "The scheduled-activity Timepoint Offset could not be verified." };
+    }
+
+    function bplCancelSAModal(modal) {
+        if (!modal) return false;
+        var cancelButton = modal.querySelector("button[data-dismiss='modal'], a[data-dismiss='modal']");
+        if (!cancelButton) {
+            var buttons = modal.querySelectorAll(".modal-footer button, .modal-footer a");
+            for (var i = 0; i < buttons.length; i++) {
+                if (normalizeSAText(buttons[i].textContent || "").trim().toLowerCase() === "cancel") {
+                    cancelButton = buttons[i];
+                    break;
+                }
+            }
+        }
+        if (!cancelButton) return false;
+        cancelButton.click();
+        return true;
+    }
+
     async function startBPLUpdateProcess(updateItems) {
         log("BPL Update: starting update process for " + updateItems.length + " modified items");
 
+        var updateDecisionResolver = null;
         var progressContent = createBPLProgressPopup(updateItems);
         BPL_PROGRESS_POPUP_REF = createPopup({
             title: "PLAP Builder - Updating Existing Items",
@@ -12499,6 +13192,11 @@
                 BPL_CANCELLED = true;
                 log("BPL Update: progress popup closed by user (X button)");
                 BPL_PROGRESS_POPUP_REF = null;
+                if (updateDecisionResolver) {
+                    var resolveDecision = updateDecisionResolver;
+                    updateDecisionResolver = null;
+                    resolveDecision("cancel");
+                }
             }
         });
 
@@ -12507,6 +13205,12 @@
             return;
         }
 
+        var retryFailedOnly = false;
+        while (!BPL_CANCELLED) {
+            if (retryFailedOnly) {
+                progressContent.setRunning("Retrying failed existing-form updates...");
+                log("BPL Update: retrying failed existing-form updates only");
+            }
         for (var idx = 0; idx < updateItems.length; idx++) {
             if (BPL_CANCELLED) {
                 log("BPL Update: cancelled");
@@ -12514,11 +13218,12 @@
             }
 
             var item = updateItems[idx];
+            if (retryFailedOnly && item.status !== "Failed") continue;
 
             if (!item.editHref) {
-                log("BPL Update: no editHref for item " + item.label + ", skipping");
-                item.status = "Skipped";
-                progressContent.updateItem(idx, "Skipped");
+                log("BPL Update: no editHref for item " + item.label);
+                item.status = "Failed";
+                progressContent.updateItem(idx, "Failed");
                 continue;
             }
 
@@ -12529,6 +13234,14 @@
 
             try {
                 if (BPL_CANCELLED) {
+                    break;
+                }
+
+                var priorModalClosed = await waitForSAModalClose(5000);
+                if (!priorModalClosed) {
+                    log("BPL Update: an earlier scheduled-activity modal is still open; stopping before the next update");
+                    item.status = "Failed";
+                    progressContent.updateItem(idx, "Failed");
                     break;
                 }
 
@@ -12684,15 +13397,33 @@
 
                 var preWindow = document.getElementById("preWindow");
                 var postWindow = document.getElementById("postWindow");
-                if (preWindow) {
-                    preWindow.value = item.preWindow || "";
-                    preWindow.dispatchEvent(new Event("input", { bubbles: true }));
-                    log("BPL Update: Pre-Window set to '" + (item.preWindow || "") + "'");
+                var windowControlError = "";
+                if (item.preWindow !== null && typeof item.preWindow !== "undefined" &&
+                    (!preWindow || (preWindow.disabled && String(preWindow.value) !== String(item.preWindow)))) {
+                    windowControlError = "Pre-Window control is unavailable or cannot accept the requested value.";
                 }
-                if (postWindow) {
-                    postWindow.value = item.postWindow || "";
+                if (item.postWindow !== null && typeof item.postWindow !== "undefined" &&
+                    (!postWindow || (postWindow.disabled && String(postWindow.value) !== String(item.postWindow)))) {
+                    windowControlError = windowControlError || "Post-Window control is unavailable or cannot accept the requested value.";
+                }
+                if (windowControlError) {
+                    log("BPL Update: " + windowControlError + "; cancelling item " + item.label);
+                    bplCancelSAModal(modal);
+                    await waitForSAModalClose(5000);
+                    item.status = "Failed";
+                    item.message = windowControlError;
+                    progressContent.updateItem(idx, "Failed", windowControlError);
+                    continue;
+                }
+                if (preWindow && !preWindow.disabled && item.preWindow !== null && typeof item.preWindow !== "undefined") {
+                    preWindow.value = String(item.preWindow);
+                    preWindow.dispatchEvent(new Event("input", { bubbles: true }));
+                    log("BPL Update: Pre-Window set to '" + String(item.preWindow) + "'");
+                }
+                if (postWindow && !postWindow.disabled && item.postWindow !== null && typeof item.postWindow !== "undefined") {
+                    postWindow.value = String(item.postWindow);
                     postWindow.dispatchEvent(new Event("input", { bubbles: true }));
-                    log("BPL Update: Post-Window set to '" + (item.postWindow || "") + "'");
+                    log("BPL Update: Post-Window set to '" + String(item.postWindow) + "'");
                 }
 
                 var refActivityEl = document.getElementById("referenceActivity");
@@ -12760,6 +13491,16 @@
                     log("BPL Update: Skipping time offset (Reference Activity checked)");
                 }
 
+                var timepointOffsetResult = bplSetFormOffsetSeconds(item.timepointOffsetSeconds);
+                if (!timepointOffsetResult.ok) {
+                    log("BPL Update: " + timepointOffsetResult.message + "; cancelling item " + item.label);
+                    bplCancelSAModal(modal);
+                    await waitForSAModalClose(5000);
+                    item.status = "Failed";
+                    item.message = timepointOffsetResult.message;
+                    progressContent.updateItem(idx, "Failed", timepointOffsetResult.message);
+                    continue;
+                }
                 await sleep(300);
 
                 if (BPL_CANCELLED) {
@@ -12807,19 +13548,57 @@
             }
         }
 
-        if (!BPL_CANCELLED) {
+            if (BPL_CANCELLED) break;
+
+            for (var pendingIdx = 0; pendingIdx < updateItems.length; pendingIdx++) {
+                if (updateItems[pendingIdx].status === "Pending" || updateItems[pendingIdx].status === "Processing") {
+                    updateItems[pendingIdx].status = "Failed";
+                    progressContent.updateItem(pendingIdx, "Failed");
+                }
+            }
+            var failedUpdateCount = updateItems.filter(function(updateItem) {
+                return updateItem.status === "Failed";
+            }).length;
+            if (failedUpdateCount > 0) {
+                progressContent.updateStatus(failedUpdateCount + " existing-form update(s) failed. Retry them or continue with the remaining workflow.");
+                progressContent.setStopped();
+                var decision = await new Promise(function(resolve) {
+                    var settled = false;
+                    updateDecisionResolver = function(value) {
+                        if (settled) return;
+                        settled = true;
+                        updateDecisionResolver = null;
+                        resolve(value);
+                    };
+                    progressContent.setUpdateDecision(
+                        function() { if (updateDecisionResolver) updateDecisionResolver("retry"); },
+                        function() { if (updateDecisionResolver) updateDecisionResolver("continue"); },
+                        failedUpdateCount
+                    );
+                });
+                if (decision === "retry" && !BPL_CANCELLED) {
+                    retryFailedOnly = true;
+                    continue;
+                }
+                if (decision === "continue" && !BPL_CANCELLED) {
+                    progressContent.updateStatus("Continuing with " + failedUpdateCount + " failed existing-form update(s) acknowledged.");
+                    progressContent.setComplete();
+                }
+                break;
+            }
+
             progressContent.updateStatus("Updates completed!");
             progressContent.setComplete();
             log("BPL Update: all update items processed");
+            break;
+        }
 
-            // Remove successfully updated auto-populated forms from the active builder state
-            // so the current UI does not keep stale duplicates after update.
+        if (!BPL_CANCELLED) {
             var removedFromSession = 0;
             for (var ri = 0; ri < updateItems.length; ri++) {
                 var rItem = updateItems[ri];
                 if (rItem.status !== "Success") continue;
                 if (!rItem.formKey) continue;
-
             }
             if (removedFromSession > 0) {
                 saveSession();
@@ -12845,7 +13624,7 @@
 
         // Reset BPL_CANCELLED since the programmatic .close() above triggers
         // the popup's onClose callback which sets BPL_CANCELLED = true.
-        // The update phase already completed successfully at this point.
+        // The user chose to continue after the update phase; reset the close callback's cancellation flag.
         BPL_CANCELLED = false;
 
         var preAddReferenceReady = await bplExecutePreAddReferenceArchiveIfNeeded(addItems);
@@ -13199,6 +13978,16 @@
                     log("PLAP Builder: Skipping time offset (Reference Activity checked)");
                 }
 
+                var timepointOffsetResult = bplSetFormOffsetSeconds(item.timepointOffsetSeconds);
+                if (!timepointOffsetResult.ok) {
+                    log("PLAP Builder: " + timepointOffsetResult.message + "; cancelling item " + item.label);
+                    bplCancelSAModal(modal);
+                    await waitForSAModalClose(5000);
+                    item.status = "Failed";
+                    item.message = timepointOffsetResult.message;
+                    progressContent.updateItem(idx, "Failed", timepointOffsetResult.message);
+                    continue;
+                }
                 await sleep(300);
 
                 if (BPL_CANCELLED) {
@@ -25933,8 +26722,10 @@
         { id: "Formal Expression Editor", label: "Method Editor" },
         { id: "Parse Deviation", label: "Parse Deviation" },
         { id: "Import I/E", label: "Import I/E" },
+        { id: "INC/EXC Cleaner", label: "INC/EXC Cleaner" },
         { id: "Clear Mapping", label: "Clear Mapping" },
         { id: "Copy Mapping", label: "Copy Mapping" },
+        { id: "Import Mapping", label: "Import Mapping" },
         { id: "Find Form & Events", label: "Find Form & Events" },
         { id: "Set Visibility Condition", label: "Set Visibility Condition" },
         { id: "Item Method Forms", label: "Item Method Forms" },
@@ -25997,7 +26788,7 @@
         { id: "studySetup", label: "Study Setup", items: ["Run Study Setup", "Add New Subject"] },
         { id: "barcodes", label: "Barcodes", items: ["Run ICF Consent", "Pull Barcode", "Pull Lab Barcode"] },
         { id: "activityPlan", label: "Activity Plan", items: ["PLAP Builder", "Segment Builder", "Activity Plan Removal", "Archive/Update Forms", "Copy Activity Forms", "Copy A-Plan", "Set Visibility Condition"] },
-        { id: "eligibility", label: "Eligibility", items: ["Import I/E", "Copy Mapping", "Clear Mapping"] },
+        { id: "eligibility", label: "Eligibility", items: ["Import I/E", "INC/EXC Cleaner", "Copy Mapping", "Import Mapping", "Clear Mapping"] },
         { id: "library", label: "Library", items: ["Import from Library", "Import From Library", "Mapping List Formatter", "Edit Study Events List", "Edit Item Reference", "Edit Forms"] },
         { id: "labPanel", label: "Lab Panel", items: ["Lab Panels Builder"] },
         { id: "testerCoder", label: "Tester/Coder", items: ["Run Form", "Collect All", "Search Methods", "Formal Expression Editor", "Item Method Forms", "Parse Study Event", "Parse Forms"] },
@@ -26769,6 +27560,7 @@
         "Copy A-Plan": "Copies forms, segment placement, study-event mappings, and scheduled-activity configuration from one Activity Plan into an editable destination Activity Plan, using an isolated full-screen workspace.",
         "Set Visibility Condition": "Sets show/hide conditions on scheduled activity forms using auto-populated visibility references, with refresh handling for slow visibility loads.",
         "Import I/E": "Maps inclusion/exclusion check items to the correct Activity Plan forms and items. Shows the expected eligibility default next to each empty dropdown and supports selective mapping cleanup.",
+        "INC/EXC Cleaner": "Extracts protocol inclusion and exclusion criteria from local PDF or Word documents, preserves criterion order and nested lists, and copies each section separately.",
         "Copy Mapping": "Copies eligibility mappings. Existing mappings load into a full-screen staging workspace where you can change the Activity Plan, Cohort Type, and Cohort for one row or in bulk, then each copy is created through ClinSpark's own Copy form. When the Activity Plan changes, the most similar Scheduled Activity, Check Item, and Lab Test in the new plan are picked automatically; if nothing similar exists, it pauses so you can choose, then carries on. Each saved copy is checked afterwards so the Cohort Type matches.",
         "Clear Mapping": "Scans the eligibility mappings on the page, lists them for selection (with Select All / Deselect All), and removes only the mappings you confirm.",
         "Import from Library": "Imports forms from another study library. Supports cached scans, duplicate import copies of the same source form, per-copy form names, item group and item renames, item inclusion settings, lock-on-save, confirmation warnings, progress tracking, and cancel/resume cleanup.",
@@ -41609,6 +42401,33 @@
     var COPY_MAPPING_POPUP_REF = null;
     var COPY_MAPPING_CANCELLED = false;
 
+    function copyMappingNormalizePanelWidths(widths) {
+        if (!Array.isArray(widths) || widths.length !== 3) return null;
+        var values = widths.map(function(value) { return Number(value); });
+        if (values.some(function(value) { return !isFinite(value) || value <= 0; })) return null;
+        var total = values.reduce(function(sum, value) { return sum + value; }, 0);
+        if (!isFinite(total) || total <= 0) return null;
+        values = values.map(function(value) { return value / total * 3; });
+        if (values.some(function(value) { return value < 0.35 || value > 2.3; })) return null;
+        return values;
+    }
+    function copyMappingCalculatePanelWidths(startWidths, dividerIndex, delta) {
+        if (!Array.isArray(startWidths) || startWidths.length !== 3 || (dividerIndex !== 0 && dividerIndex !== 1)) return null;
+        var widths = startWidths.map(function(width) { return Number(width); });
+        if (widths.some(function(width) { return !isFinite(width) || width <= 0; })) return null;
+        var pairWidth = widths[dividerIndex] + widths[dividerIndex + 1];
+        var minWidthA = Math.min(180, pairWidth * 0.45, widths[dividerIndex]);
+        var minWidthB = Math.min(180, pairWidth * 0.45, widths[dividerIndex + 1]);
+        var movement = Number(delta);
+        if (!isFinite(movement)) return null;
+        movement = Math.max(minWidthA - widths[dividerIndex], Math.min(widths[dividerIndex + 1] - minWidthB, movement));
+        widths[dividerIndex] += movement;
+        widths[dividerIndex + 1] -= movement;
+        var total = widths.reduce(function(sum, width) { return sum + width; }, 0);
+        if (!isFinite(total) || total <= 0) return null;
+        return widths.map(function(width) { return width / total * 3; });
+    }
+
     function copyMappingLog(msg) { log("Copy Mapping: " + String(msg)); }
     function copyMappingNormalize(text) { return String(text || "").replace(/\s+/g, " ").trim(); }
     function copyMappingKeyText(text) {
@@ -41649,21 +42468,33 @@
             code: codeMatch ? copyMappingNormalize(codeMatch[1]) : ""
         };
     }
-    function copyMappingExtractRow(tr, index) {
+    function copyMappingExtractCheckField(cell, labTest) {
+        if (labTest) return { type: "Lab Test", value: labTest.text };
+        var labels = cell ? cell.querySelectorAll(".vertSep") : [];
+        for (var i = 0; i < labels.length; i++) {
+            var text = copyMappingNormalize(labels[i].textContent);
+            if (/^Code\s*List\b/i.test(text)) return { type: "Code List", value: copyMappingNormalize(text.replace(/^Code\s*List\s*:?\s*/i, "")) };
+            if (/^Value\b/i.test(text)) return { type: "Value", value: copyMappingNormalize(text.replace(/^Value\s*:?\s*/i, "")) };
+        }
+        return { type: "Value", value: "" };
+    }
+    function copyMappingExtractRow(tr, index, allowMissingCopyLink) {
         var tds = tr ? tr.querySelectorAll("td") : [];
         if (!tds || tds.length < 9) return null;
         var copyLink = tr.querySelector("a[href*='/secure/crfdesign/studylibrary/eligibility/copy/']");
-        if (!copyLink) return null;
+        if (!copyLink && !allowMissingCopyLink) return null;
         var itemLink = tds[0].querySelector("a[href*='/secure/crfdesign/studylibrary/show/item/']");
         var checkItemLink = tds[5].querySelector("a[href*='/secure/crfdesign/studylibrary/show/item/']");
         var saLink = tds[4].querySelector("a[href*='/secure/crfdesign/activityplans/show/']");
         var apSpan = tds[4].querySelector('span.tooltips[data-original-title="Activity Plan"]');
-        var copyUrl = copyLink.getAttribute("href") || "";
+        var copyUrl = copyLink ? (copyLink.getAttribute("href") || "") : "";
         var idMatch = copyUrl.match(/\/copy\/(\d+)/);
         var uid = "cm_src_" + String(index) + "_" + String(idMatch && idMatch[1] ? idMatch[1] : Date.now());
-        var itemType = copyMappingNormalize(tds[0].childNodes[0] ? tds[0].childNodes[0].textContent : "");
+        var itemTypeMatch = copyMappingNormalize(tds[0].textContent).match(/^(Inclusion|Exclusion)\b/i);
+        var itemType = itemTypeMatch ? itemTypeMatch[1] : "";
         var labTest = copyMappingExtractLabTest(tds[5]) || copyMappingExtractLabTest(tds[0]);
         var labTestCell = labTest && copyMappingExtractLabTest(tds[5]) ? tds[5] : tds[0];
+        var checkField = copyMappingExtractCheckField(tds[5], labTest);
         var rec = {
             uid: uid,
             sourceUid: uid,
@@ -41676,6 +42507,8 @@
             scheduledActivityText: saLink ? copyMappingNormalize(saLink.textContent) : copyMappingNormalize(tds[4].textContent),
             activityPlanText: apSpan ? copyMappingNormalize(apSpan.textContent) : "",
             checkItemText: checkItemLink ? copyMappingNormalize(checkItemLink.textContent) : copyMappingNormalize(tds[5].textContent),
+            fieldType: checkField.type,
+            fieldValue: checkField.value,
             labTestText: labTest ? labTest.text : "",
             labTestName: labTest ? labTest.name : "",
             labTestCode: labTest ? labTest.code : "",
@@ -41720,9 +42553,10 @@
         return options;
     }
     async function copyMappingCollectModalOptions() {
-        var options = { eligibility: [], activityPlans: [], cohorts: [], cohortTypes: [], sex: [] };
+        var options = { eligibility: [], activityPlans: [], cohorts: [], cohortTypes: [], sex: [], modalOpened: false };
         var opened = await openAddEligibilityModal();
         if (!opened) return options;
+        options.modalOpened = true;
         await sleep(600);
         options.eligibility = copyMappingCollectSelectOptions("select#eligibilityItemRef");
         options.activityPlans = copyMappingCollectSelectOptions("select#activityPlan");
@@ -41783,7 +42617,8 @@
     }
     function copyMappingCreateRow(item, mode, onChange) {
         var row = document.createElement("div");
-        row.style.cssText = "display:grid;grid-template-columns:auto 1fr auto;gap:8px;align-items:start;padding:10px;border-bottom:1px solid #2b2b2b;background:" + (item.dirty ? "rgba(91,67,199,0.22)" : "transparent") + ";outline:" + (item.dirty ? "1px solid #8f7bff" : "none") + ";";
+        var hasAction = mode !== "importSource";
+        row.style.cssText = "display:grid;grid-template-columns:auto 1fr" + (hasAction ? " auto" : "") + ";gap:8px;align-items:start;padding:10px;border-bottom:1px solid #2b2b2b;background:" + (item.importDuplicate ? "rgba(220,53,69,0.14)" : (item.dirty ? "rgba(91,67,199,0.22)" : "transparent")) + ";outline:" + (item.importDuplicate ? "2px solid #e05260" : (item.dirty ? "1px solid #8f7bff" : "none")) + ";";
         var cb = document.createElement("input");
         cb.type = "checkbox";
         cb.style.cssText = "margin-top:3px;accent-color:#7c5cff;cursor:pointer;";
@@ -41803,14 +42638,19 @@
         path.textContent = copyMappingShort(item.scheduledActivityText || "", 92) + (item.activityPlanText ? " | " + copyMappingShort(item.activityPlanText, 72) : "");
         var check = document.createElement("div");
         check.style.cssText = "color:#d7dced;font-size:11px;line-height:1.35;";
-        check.textContent = "Check: " + copyMappingShort(item.checkItemText || "", 70) + " | " + (item.operator || "") + " " + (item.value || "");
+        check.textContent = "Check: " + copyMappingShort(item.checkItemText || "", 70) +
+            (item.fieldType ? " | " + item.fieldType + (item.fieldValue ? ": " + copyMappingShort(item.fieldValue, 60) : "") : "") +
+            " | " + (item.operator || "") + " " + (item.value || "");
         body.appendChild(title); body.appendChild(meta); body.appendChild(path); body.appendChild(check);
         row.appendChild(body);
-        var action = document.createElement("button");
-        action.textContent = mode === "source" ? "Copy" : "X";
-        action.title = mode === "source" ? "Copy this mapping to the staging list" : "Remove staged copy";
-        action.style.cssText = "background:" + (mode === "source" ? "#2f80ed" : "#8b2f3d") + ";color:#fff;border:none;border-radius:5px;padding:5px 8px;font-size:11px;font-weight:700;cursor:pointer;";
-        row.appendChild(action);
+        var action = null;
+        if (hasAction) {
+            action = document.createElement("button");
+            action.textContent = mode === "source" ? "Copy" : "X";
+            action.title = mode === "source" ? "Copy this mapping to the staging list" : "Remove staged copy";
+            action.style.cssText = "background:" + (mode === "source" ? "#2f80ed" : "#8b2f3d") + ";color:#fff;border:none;border-radius:5px;padding:5px 8px;font-size:11px;font-weight:700;cursor:pointer;";
+            row.appendChild(action);
+        }
         row._copyMappingItem = item;
         row._copyMappingCheckbox = cb;
         row._copyMappingAction = action;
@@ -41914,8 +42754,8 @@
         var root = document.createElement("div");
         root.style.cssText = "height:100%;min-height:0;display:grid;grid-template-columns:1fr 8px 1fr 8px 0.82fr;gap:0;color:#fff;font-size:12px;";
         var savedWidths = null;
-        try { savedWidths = JSON.parse(localStorage.getItem(STORAGE_COPY_MAPPING_WIDTHS) || "null"); } catch (e) {}
-        if (savedWidths && savedWidths.length === 3) root.style.gridTemplateColumns = savedWidths[0] + "fr 8px " + savedWidths[1] + "fr 8px " + savedWidths[2] + "fr";
+        try { savedWidths = copyMappingNormalizePanelWidths(JSON.parse(localStorage.getItem(STORAGE_COPY_MAPPING_WIDTHS) || "null")); } catch (e) {}
+        if (savedWidths) root.style.gridTemplateColumns = savedWidths[0] + "fr 8px " + savedWidths[1] + "fr 8px " + savedWidths[2] + "fr";
         function panel(titleText) {
             var p = document.createElement("div");
             p.style.cssText = "display:flex;flex-direction:column;min-width:0;min-height:0;padding:10px;background:#101010;border:1px solid #2d2d2d;";
@@ -42007,23 +42847,36 @@
         right.appendChild(config);
         function resizer(idx) {
             var r = document.createElement("div");
-            r.style.cssText = "cursor:col-resize;background:#262626;";
+            r.style.cssText = "cursor:col-resize;background:#262626;touch-action:none;user-select:none;";
             r.addEventListener("mousedown", function(e) {
+                if (e.button !== 0) return;
                 var startX = e.clientX;
                 var panelEls = [left, middle, right];
-                var widths = panelEls.map(function(p) { return p.getBoundingClientRect().width; });
+                var startWidths = panelEls.map(function(p) { return p.getBoundingClientRect().width; });
+                if (startWidths.some(function(width) { return !isFinite(width) || width <= 0; })) return;
+                var lastWidths = null;
+                var previousUserSelect = document.documentElement.style.userSelect;
+                document.documentElement.style.userSelect = "none";
                 function move(ev) {
-                    var dx = ev.clientX - startX;
-                    if (idx === 0) { widths[0] += dx; widths[1] -= dx; } else { widths[1] += dx; widths[2] -= dx; }
-                    var total = Math.max(1, widths[0] + widths[1] + widths[2]);
-                    var fr = widths.map(function(w) { return Math.max(0.35, w / total * 3); });
+                    var fr = copyMappingCalculatePanelWidths(startWidths, idx, ev.clientX - startX);
+                    if (!fr) return;
                     root.style.gridTemplateColumns = fr[0] + "fr 8px " + fr[1] + "fr 8px " + fr[2] + "fr";
-                    try { localStorage.setItem(STORAGE_COPY_MAPPING_WIDTHS, JSON.stringify(fr)); } catch (err) {}
+                    lastWidths = fr;
                 }
-                function up() { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); }
+                function up() {
+                    document.removeEventListener("mousemove", move);
+                    document.removeEventListener("mouseup", up);
+                    window.removeEventListener("blur", up);
+                    document.documentElement.style.userSelect = previousUserSelect;
+                    if (lastWidths) {
+                        try { localStorage.setItem(STORAGE_COPY_MAPPING_WIDTHS, JSON.stringify(lastWidths)); } catch (err) {}
+                    }
+                }
                 document.addEventListener("mousemove", move);
                 document.addEventListener("mouseup", up);
+                window.addEventListener("blur", up);
                 e.preventDefault();
+                e.stopPropagation();
             });
             return r;
         }
@@ -42679,10 +43532,12 @@
                 var id = href.split("/").pop();
                 var tr = links[i].closest("tr");
                 var tds = tr ? tr.querySelectorAll("td") : [];
+                var mapping = tr ? copyMappingExtractRow(tr, i) : null;
                 rows[id] = {
                     id: id,
                     itemName: tds[0] ? copyMappingNormalize(tds[0].textContent) : "",
-                    cohortType: tds[3] ? copyMappingNormalize(tds[3].textContent) : ""
+                    cohortType: tds[3] ? copyMappingNormalize(tds[3].textContent) : "",
+                    duplicateKey: mapping ? importMappingDuplicateKey(mapping) : ""
                 };
             }
             return rows;
@@ -42771,7 +43626,8 @@
         await copyMappingCloseModalAfterSubmit();
         return { ok: true, detail: "Saved" };
     }
-    async function copyMappingSubmitModalForm(item, expectedCohortType) {
+    async function copyMappingSubmitModalForm(item, expectedCohortType, shouldCancel) {
+        if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
         var modal = copyMappingModalRoot();
         var form = modal ? modal.querySelector("form#modalInput") : null;
         if (!form) return { ok: false, detail: "Copy form not found" };
@@ -42779,6 +43635,7 @@
         if (cohortSel && expectedCohortType !== null && expectedCohortType !== undefined && cohortSel.value !== expectedCohortType) {
             copyMappingLog("cohort type drifted before Save (hidden=" + (cohortSel.value || "(blank)") + "); reapplying");
             var reapplied = await copyMappingSetCohortType(item.cohortType || "");
+            if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
             if (!reapplied.ok || reapplied.value !== expectedCohortType) return { ok: false, detail: "Cohort Type changed before Save and could not be restored" };
         }
         copyMappingLogCohortTypeState("before save", item, expectedCohortType);
@@ -42789,6 +43646,7 @@
             return { ok: false, detail: "Refusing to save: form would submit Cohort Type " + (payloadCohortType || "(blank)") + " instead of " + (expectedCohortType || "(blank)") };
         }
         var beforeRows = await copyMappingFetchListRows();
+        if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped before saving" };
         var saveBtn = modal.querySelector("#actionButton");
         var result = saveBtn ? await copyMappingClickSaveAndWait(modal, saveBtn) : await copyMappingDirectSave(form, expectedCohortType);
         copyMappingLog("save result ok=" + result.ok + " detail=" + result.detail);
@@ -42976,9 +43834,10 @@
         }
         return { ok: true };
     }
-    async function copyMappingConfigureLabTest(item, ctx, progress) {
+    async function copyMappingConfigureLabTest(item, ctx, progress, shouldCancel) {
         if (!item || !item.labTestText) return { ok: true };
         var rows = await copyMappingWaitForLabRows(10000);
+        if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
         if (!rows.length) {
             copyMappingLog("lab test table did not load for " + item.labTestText);
             return { ok: false, detail: "Lab test table did not load for " + item.labTestText };
@@ -42996,13 +43855,15 @@
                     (item.operator ? ", Operator '" + item.operator + "'" : "") + (item.value ? " and Value '" + item.value + "'" : "") +
                     " are filled in from the source for the ticked rows unless you set them yourself.",
                 mode: "continue",
-                validate: function() { return copyMappingCheckedLabRows().length ? "" : "Tick at least one lab test first."; }
+                validate: function() { return copyMappingCheckedLabRows().length ? "" : "Tick at least one lab test first."; },
+                shouldCancel: shouldCancel
             });
             if (!manual.ok) return manual;
             var ticked = copyMappingCheckedLabRows();
             for (var ti = 0; ti < ticked.length; ti++) {
                 var tickedRow = ticked[ti].closest("tr");
                 var fill = await copyMappingFillLabRow(tickedRow, item, true);
+                if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
                 if (!fill.ok) return fill;
             }
             copyMappingLog("lab test set manually: " + ticked.map(function(cb) { return copyMappingLabRowInfo(cb.closest("tr")).name; }).join("; "));
@@ -43167,6 +44028,42 @@
             }
             return bonus;
         });
+    }
+    function copyMappingExtractItemCodes(text) {
+        var matches = [];
+        var seen = {};
+        var value = String(text || "");
+        try { value = value.normalize("NFKC"); } catch (e) {}
+        var pattern = /(^|[^A-Za-z0-9_])([A-Za-z][A-Za-z0-9]*_[A-Za-z0-9][A-Za-z0-9_]*)(?=$|[^A-Za-z0-9_])/g;
+        var match;
+        while ((match = pattern.exec(value))) {
+            var code = match[2].toUpperCase();
+            if (!seen[code]) { seen[code] = true; matches.push(code); }
+        }
+        var eligibilityPattern = /(^|[^A-Za-z0-9_])((?:INC|EXC)\d+[A-Za-z]?)(?=$|[^A-Za-z0-9_])/gi;
+        while ((match = eligibilityPattern.exec(value))) {
+            var eligibilityCode = match[2].toUpperCase();
+            if (!seen[eligibilityCode]) { seen[eligibilityCode] = true; matches.push(eligibilityCode); }
+        }
+        return matches;
+    }
+    function copyMappingFindExactItemMatch(ctx, candidates, fallbackText) {
+        var sourceText = ctx && ctx.sourceItem ? ctx.sourceItem.value : fallbackText;
+        var sourceKey = copyMappingNormalize(sourceText).toLowerCase();
+        if (!sourceKey) return null;
+        var exactNameMatches = (candidates || []).filter(function(candidate) {
+            return copyMappingNormalize(candidate.value).toLowerCase() === sourceKey;
+        });
+        if (exactNameMatches.length === 1) return { candidate: exactNameMatches[0], how: "exact item name" };
+        if (exactNameMatches.length > 1) return { ambiguous: true };
+        var sourceCodes = copyMappingExtractItemCodes(sourceText);
+        if (sourceCodes.length !== 1) return null;
+        var sourceCode = sourceCodes[0];
+        var codeMatches = (candidates || []).filter(function(candidate) {
+            return copyMappingExtractItemCodes(candidate.value).indexOf(sourceCode) !== -1;
+        });
+        if (codeMatches.length === 1) return { candidate: codeMatches[0], how: "exact item code " + sourceCode };
+        return codeMatches.length > 1 ? { ambiguous: true } : null;
     }
     var COPY_MAPPING_AJAX_HELP_URL = "/secure/crfdesign/studylibrary/eligibility/ajaxHelp";
     var COPY_MAPPING_SA_MIN_SCORE = 0.35;
@@ -43409,6 +44306,7 @@
         copyMappingLog("waiting for manual input: " + opts.title);
         try {
             while (Date.now() < deadline) {
+                if (opts.shouldCancel && opts.shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
                 if (COPY_MAPPING_CANCELLED) return { ok: false, skipped: true, detail: "Cancelled" };
                 if (state.skipped) return { ok: false, skipped: true, detail: "Skipped by user at: " + opts.title };
                 if (copyMappingIsModalClosed(modal)) return { ok: false, detail: "Copy modal was closed during manual step: " + opts.title };
@@ -43464,15 +44362,17 @@
     }
     // After the Activity Plan changes ClinSpark clears Scheduled Activity, Check Item and the value
     // fields. Re-select them with the most similar options in the new plan, or wait for the user.
-    async function copyMappingResolvePlanTargets(ctx, item, progress) {
+    async function copyMappingResolvePlanTargets(ctx, item, progress, shouldCancel) {
         var planSel = copyMappingModalQuery("select#activityPlan");
         var planId = planSel ? planSel.value : "";
         var destSAs = await copyMappingAjaxHelp("scheduledActivities", planId);
+        if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
         if (destSAs) await copyMappingWaitForOptionCount("select#scheduledActivity", destSAs.length, 12000);
         else {
             await copyMappingWaitForModalSettle(800, 12000);
             destSAs = copyMappingOptionsAsCandidates("select#scheduledActivity");
         }
+        if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
         var autoSaId = (copyMappingModalQuery("select#scheduledActivity") || {}).value || "";
         if (autoSaId) {
             // ClinSpark auto-selected the same form in the new plan; let its item load finish first.
@@ -43480,6 +44380,7 @@
             if (autoItems) await copyMappingWaitForOptionCount("select#itemRef", autoItems.length, 12000);
         }
         await copyMappingWaitForModalSettle(700, 8000);
+        if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
         if (!destSAs.length) return { ok: false, detail: "New activity plan has no scheduled activities" };
 
         var saRanked = copyMappingRankScheduledActivities(ctx, destSAs, item.scheduledActivityText);
@@ -43501,7 +44402,8 @@
                     "\n\nPick one in the Copy modal (or below). The automator continues automatically once it is selected.",
                 mode: "watch",
                 suggestions: copyMappingSuggestionsFrom(saRanked, "select#scheduledActivity", 3),
-                watch: function() { return (copyMappingModalQuery("select#scheduledActivity") || {}).value || ""; }
+                watch: function() { return (copyMappingModalQuery("select#scheduledActivity") || {}).value || ""; },
+                shouldCancel: shouldCancel
             });
             if (!manualSa.ok) return manualSa;
             saId = manualSa.value;
@@ -43510,23 +44412,32 @@
         copyMappingLog("scheduled activity -> '" + copyMappingSelectedOptionText("select#scheduledActivity") + "' (" + saNote + ")");
 
         var destItems = await copyMappingAjaxHelp("items", saId);
+        if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
         if (destItems) await copyMappingWaitForOptionCount("select#itemRef", destItems.length, 12000);
         else {
             await copyMappingWaitForModalSettle(800, 12000);
             destItems = copyMappingOptionsAsCandidates("select#itemRef");
         }
         await copyMappingWaitForModalSettle(500, 6000);
+        if (shouldCancel && shouldCancel()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
         if (!destItems.length) return { ok: false, detail: "Selected scheduled activity has no items" };
 
         var itemRanked = copyMappingRankItems(ctx, destItems, item.checkItemText);
         copyMappingLogRanking("check item for '" + copyMappingShort(ctx.sourceItem ? ctx.sourceItem.value : item.checkItemText, 70) + "'", itemRanked);
+        var exactItemMatch = copyMappingFindExactItemMatch(ctx, destItems, item.checkItemText);
         var itemId = "";
         var itemNote = "";
         var currentItem = (copyMappingModalQuery("select#itemRef") || {}).value || "";
         if (currentItem && ctx.itemRefId && currentItem === String(ctx.itemRefId)) {
             itemId = currentItem;
             itemNote = "same item";
-        } else if (copyMappingIsConfidentMatch(itemRanked, COPY_MAPPING_ITEM_MIN_SCORE, COPY_MAPPING_ITEM_MIN_MARGIN)) {
+        } else if (exactItemMatch && !exactItemMatch.ambiguous) {
+            itemId = String(exactItemMatch.candidate.id);
+            itemNote = exactItemMatch.how;
+            if (currentItem !== itemId && !copyMappingSelectModalValue("select#itemRef", itemId)) {
+                return { ok: false, detail: "Could not select exact check item " + exactItemMatch.candidate.value };
+            }
+        } else if (!exactItemMatch && copyMappingIsConfidentMatch(itemRanked, COPY_MAPPING_ITEM_MIN_SCORE, COPY_MAPPING_ITEM_MIN_MARGIN)) {
             itemId = String(itemRanked[0].candidate.id);
             itemNote = itemRanked[0].bonus >= 1 ? "same item" : "best match " + Math.round(itemRanked[0].base * 100) + "%" + (itemRanked[0].bonus >= 0.3 ? ", lab tests match" : "");
             if (currentItem !== itemId && !copyMappingSelectModalValue("select#itemRef", itemId)) {
@@ -43542,7 +44453,8 @@
                     "\n\nPick one in the Copy modal (or below). The automator continues automatically once it is selected.",
                 mode: "watch",
                 suggestions: copyMappingSuggestionsFrom(itemRanked, "select#itemRef", 3),
-                watch: function() { return (copyMappingModalQuery("select#itemRef") || {}).value || ""; }
+                watch: function() { return (copyMappingModalQuery("select#itemRef") || {}).value || ""; },
+                shouldCancel: shouldCancel
             });
             if (!manualItem.ok) return manualItem;
             itemId = manualItem.value;
@@ -43597,7 +44509,7 @@
         return bestScore >= (minScore || 0.6) ? best : null;
     }
     // Applies Operator and Value for non-lab items, choosing the control ClinSpark actually shows.
-    async function copyMappingApplyComparatorAndValue(item, ctx, progress) {
+    async function copyMappingApplyComparatorAndValue(item, ctx, progress, shouldCancel) {
         var compDiv = copyMappingModalQuery("#comparatorDiv");
         var compSel = copyMappingModalQuery("select#eligibilityComparator");
         if (item.operator && compSel && (!compDiv || copyMappingIsShown(compDiv))) {
@@ -43610,7 +44522,8 @@
                     title: "Set the Operator",
                     message: "Operator '" + item.operator + "' is not available for the selected Check Item.\nChoose the Operator in the Copy modal, then click Continue.",
                     mode: "continue",
-                    validate: function() { return (copyMappingModalQuery("select#eligibilityComparator") || {}).value ? "" : "Select an Operator first."; }
+                    validate: function() { return (copyMappingModalQuery("select#eligibilityComparator") || {}).value ? "" : "Select an Operator first."; },
+                    shouldCancel: shouldCancel
                 });
                 if (!manualComp.ok) return manualComp;
             }
@@ -43644,7 +44557,8 @@
                 title: "Set the Value",
                 message: "Value '" + wantedValue + "' was not found in the " + label + " list.\nChoose the Value in the Copy modal, then click Continue.",
                 mode: "continue",
-                validate: function() { return (copyMappingModalQuery(selector) || {}).value ? "" : "Select a Value first."; }
+                validate: function() { return (copyMappingModalQuery(selector) || {}).value ? "" : "Select a Value first."; },
+                shouldCancel: shouldCancel
             });
             return manualVal.ok ? { ok: true } : manualVal;
         }
@@ -43752,6 +44666,967 @@
         var options = await copyMappingCollectModalOptions();
         copyMappingShowPanel(rows, options);
     }
+
+    //==========================
+    // IMPORT MAPPING FEATURE
+    //==========================
+    var STORAGE_IMPORT_MAPPING_WIDTHS = "activityPlanState.importMapping.panelWidths";
+    var STORAGE_IMPORT_MAPPING_RUN = "activityPlanState.importMapping.pendingRun.v1";
+    var IMPORT_MAPPING_RUNNER_LOCK = "__clinSparkImportMappingRunnerV1";
+    var IMPORT_MAPPING_SCAN_LOCK = "__clinSparkImportMappingScanV1";
+    var IMPORT_MAPPING_POPUP_REF = null;
+    var IMPORT_MAPPING_MAX_ITEMS = 3000;
+    var IMPORT_MAPPING_MAX_JSON_CHARS = 2 * 1024 * 1024;
+
+    function importMappingDuplicateKey(item) {
+        return [item.itemName, item.itemType, item.scheduledActivityText, item.checkItemText, item.operator, item.value]
+            .map(function(value) { return copyMappingNormalize(value).toLowerCase(); }).join("\u001f");
+    }
+    function importMappingExportItem(item) {
+        return {
+            itemType: item.itemType || "",
+            itemName: item.itemName || "",
+            sex: item.sex || "Both",
+            cohort: item.cohort || "",
+            cohortType: item.cohortType || "",
+            scheduledActivityText: item.scheduledActivityText || "",
+            activityPlanText: item.activityPlanText || "",
+            checkItemText: item.checkItemText || "",
+            fieldType: item.fieldType || "Value",
+            fieldValue: item.fieldValue || "",
+            labTestText: item.labTestText || "",
+            labTestName: item.labTestName || "",
+            labTestCode: item.labTestCode || "",
+            outOfRange: item.outOfRange || "",
+            operator: item.operator || "",
+            value: item.value || ""
+        };
+    }
+    function importMappingNormalizeItem(raw, index) {
+        if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { error: "Mapping " + (index + 1) + " must be an object." };
+        var item = {};
+        var fields = ["itemType", "itemName", "sex", "cohort", "cohortType", "scheduledActivityText", "activityPlanText",
+            "checkItemText", "fieldType", "fieldValue", "labTestText", "labTestName", "labTestCode", "outOfRange", "operator", "value"];
+        for (var i = 0; i < fields.length; i++) {
+            var key = fields[i];
+            if (raw[key] !== undefined && raw[key] !== null && typeof raw[key] !== "string") return { error: "Mapping " + (index + 1) + " has a non-text " + key + "." };
+            item[key] = String(raw[key] || "").trim();
+            if (item[key].length > 2000) return { error: "Mapping " + (index + 1) + " has an overlong " + key + "." };
+        }
+        item.itemType = item.itemType.toLowerCase() === "exclusion" ? "Exclusion" : (item.itemType.toLowerCase() === "inclusion" ? "Inclusion" : "");
+        item.fieldType = item.fieldType || "Value";
+        if (!item.itemType || !item.itemName || !item.checkItemText || !item.scheduledActivityText || !item.activityPlanText) {
+            return { error: "Mapping " + (index + 1) + " is missing its type, item number, plan, scheduled activity, or Check Item." };
+        }
+        if (["Value", "Code List", "Lab Test"].indexOf(item.fieldType) < 0) return { error: "Mapping " + (index + 1) + " has unsupported field type '" + item.fieldType + "'." };
+        if (item.sex && ["Both", "Female", "Male"].indexOf(item.sex) < 0) return { error: "Mapping " + (index + 1) + " has unsupported Sex '" + item.sex + "'." };
+        if (item.outOfRange && !/^(yes|no)$/i.test(item.outOfRange)) return { error: "Mapping " + (index + 1) + " has invalid Out of Range value." };
+        if (item.outOfRange) item.outOfRange = /^yes$/i.test(item.outOfRange) ? "Yes" : "No";
+        item.sex = item.sex || "Both";
+        item.uid = "im_" + String(index) + "_" + Date.now() + "_" + Math.floor(Math.random() * 1000000);
+        item.dirty = false;
+        return { item: item };
+    }
+    function importMappingParseJSON(text) {
+        var rawText = String(text || "");
+        if (!rawText.trim()) return { error: "Paste mapping JSON before importing." };
+        if (rawText.length > IMPORT_MAPPING_MAX_JSON_CHARS) return { error: "JSON exceeds the 2 MB import limit." };
+        var parsed;
+        try { parsed = JSON.parse(rawText); } catch (err) { return { error: "Invalid JSON: " + String(err.message || err) }; }
+        if (!parsed || parsed.format !== "clinspark-eligibility-mappings" || parsed.version !== 1 || !Array.isArray(parsed.mappings)) {
+            return { error: "Unsupported mapping JSON. Use a ClinSpark Import Mapping export (format version 1)." };
+        }
+        if (parsed.mappings.length > IMPORT_MAPPING_MAX_ITEMS) return { error: "JSON has more than " + IMPORT_MAPPING_MAX_ITEMS + " mappings." };
+        var items = [];
+        for (var i = 0; i < parsed.mappings.length; i++) {
+            var normalized = importMappingNormalizeItem(parsed.mappings[i], i);
+            if (normalized.error) return { error: normalized.error };
+            items.push(normalized.item);
+        }
+        return { items: items };
+    }
+    function importMappingWidths(widths) {
+        return copyMappingNormalizePanelWidths(widths);
+    }
+    function importMappingApplyDuplicateFlags(items, sourceRows) {
+        var existing = {};
+        (sourceRows || []).forEach(function(item) { existing[importMappingDuplicateKey(item)] = true; });
+        (items || []).forEach(function(item) { item.importDuplicate = !!existing[importMappingDuplicateKey(item)]; });
+    }
+    async function importMappingCollectRowsForScan(progress) {
+        var deadline = Date.now() + 10000;
+        var emptySince = 0;
+        while (Date.now() < deadline) {
+            var tbody = copyMappingGetTbody();
+            if (tbody) {
+                var tableRows = tbody.querySelectorAll("tr");
+                var results = [];
+                var loadingText = false;
+                var explicitEmpty = false;
+                var hasRealRow = false;
+                for (var i = 0; i < tableRows.length; i++) {
+                    var row = tableRows[i];
+                    var rowText = copyMappingNormalize(row.textContent || "").toLowerCase();
+                    if (rowText.indexOf("no eligibility mappings exist for filter") !== -1) {
+                        copyMappingLog("Import Mapping found ClinSpark's explicit no-mappings message");
+                        return [];
+                    }
+                    if (/\b(loading|processing)\b/i.test(rowText)) loadingText = true;
+                    if (row.querySelector("td.dataTables_empty, td[colspan]") &&
+                        /no data|no matching|no eligibility|no results|0 records/i.test(rowText)) {
+                        explicitEmpty = true;
+                        continue;
+                    }
+                    if (clearMappingIsPlaceholderRow(row)) continue;
+                    hasRealRow = true;
+                    var item = copyMappingExtractRow(row, i, true);
+                    if (item) results.push(item);
+                }
+                var processing = document.querySelector("#eligibilityRefTable_processing, #eligibilityreftable_processing, .dataTables_processing");
+                var isProcessing = !!processing && (processing.offsetWidth > 0 || processing.offsetHeight > 0 || processing.getClientRects().length > 0);
+                if (results.length) {
+                    copyMappingLog("Import Mapping scanned source rows=" + String(results.length));
+                    return results;
+                }
+                if (explicitEmpty && !loadingText && !isProcessing) {
+                    copyMappingLog("Import Mapping found an explicit empty Eligibility table");
+                    return [];
+                }
+                if (loadingText || isProcessing) {
+                    emptySince = 0;
+                } else if (!hasRealRow || !results.length) {
+                    if (!emptySince) emptySince = Date.now();
+                    if (Date.now() - emptySince >= 700) {
+                        copyMappingLog("Import Mapping table settled with no mapping rows");
+                        return [];
+                    }
+                }
+            } else {
+                emptySince = 0;
+            }
+            await sleep(150);
+        }
+        copyMappingLog("Import Mapping table scan timed out; continuing with an empty source list");
+        return [];
+    }
+    function importMappingCreateLoadingPopup() {
+        var content = document.createElement("div");
+        content.setAttribute("role", "status");
+        content.setAttribute("aria-live", "polite");
+        content.style.cssText = "display:flex;align-items:center;gap:14px;padding:14px 10px;color:" + (isGlassTheme() ? THEME_TEXT_PRIMARY : "#eee") + ";";
+        var spinner = document.createElement("div");
+        var accent = isGlassTheme() ? THEME_ACCENT : "#5b43c7";
+        spinner.style.cssText = "width:28px;height:28px;box-sizing:border-box;border:3px solid " + (isGlassTheme() ? "rgba(255,255,255,0.24)" : "#383344") + ";border-top-color:" + accent + ";border-radius:50%;animation:importMappingScanSpin 0.8s linear infinite;flex:0 0 auto;";
+        var message = document.createElement("div");
+        message.style.cssText = "font-size:13px;line-height:1.5;";
+        message.textContent = "Starting Import Mapping scan...";
+        content.appendChild(spinner);
+        content.appendChild(message);
+        var style = document.createElement("style");
+        style.textContent = "@keyframes importMappingScanSpin { to { transform: rotate(360deg); } }";
+        document.head.appendChild(style);
+        var popup = createPopup({
+            title: "Import Mapping",
+            content: content,
+            width: "420px",
+            maxWidth: "92vw",
+            height: "auto",
+            maxHeight: "80vh",
+            hideClose: true,
+            draggable: false
+        });
+        var closed = false;
+        return {
+            update: function(text) { message.textContent = text; },
+            close: function() {
+                if (closed) return;
+                closed = true;
+                style.remove();
+                if (popup && typeof popup.close === "function") popup.close();
+            }
+        };
+    }
+    function importMappingShowPanel(sourceRows, options) {
+        var sourceRowsEls = [];
+        var importedItems = [];
+        var importWasRun = false;
+        var jsonOrigin = "";
+        var generatedJson = "";
+        var glassTheme = isGlassTheme();
+        var panelBg = glassTheme ? "rgba(255,255,255,0.055)" : "#101010";
+        var panelBorder = glassTheme ? "rgba(255,255,255,0.24)" : "#2d2d2d";
+        var inputBg = glassTheme ? "rgba(15,10,40,0.68)" : "#171717";
+        var inputBorder = glassTheme ? "rgba(255,255,255,0.3)" : "#333";
+        var listBg = glassTheme ? "rgba(15,10,40,0.3)" : "#121212";
+        var listBorder = glassTheme ? "rgba(255,255,255,0.2)" : "#262626";
+        var primaryText = glassTheme ? THEME_TEXT_PRIMARY : "#f4f4f5";
+        var mutedText = glassTheme ? THEME_TEXT_MUTED : "#9aa3b8";
+        var editorBg = glassTheme ? "rgba(15,10,40,0.58)" : "#0c0f16";
+        var editorText = glassTheme ? "#f7f5ff" : "#e7edf7";
+        var editorPlaceholder = glassTheme ? "rgba(255,255,255,0.62)" : "#8993a5";
+        var root = document.createElement("div");
+        root.style.cssText = "height:100%;min-height:0;display:grid;grid-template-columns:1fr 8px 1fr 8px 1fr;gap:0;color:" + primaryText + ";font-size:12px;";
+        var savedWidths = null;
+        try { savedWidths = importMappingWidths(JSON.parse(localStorage.getItem(STORAGE_IMPORT_MAPPING_WIDTHS) || "null")); } catch (e) {}
+        if (savedWidths) root.style.gridTemplateColumns = savedWidths[0] + "fr 8px " + savedWidths[1] + "fr 8px " + savedWidths[2] + "fr";
+        function panel(titleText) {
+            var p = document.createElement("div");
+            p.style.cssText = "display:flex;flex-direction:column;min-width:0;min-height:0;padding:10px;background:" + panelBg + ";border:1px solid " + panelBorder + ";color:" + primaryText + ";";
+            if (glassTheme) {
+                p.style.backdropFilter = "blur(" + THEME_BLUR_PX + "px)";
+                p.style.webkitBackdropFilter = "blur(" + THEME_BLUR_PX + "px)";
+            }
+            var title = document.createElement("div");
+            title.style.cssText = "font-size:14px;font-weight:800;color:#fff;margin-bottom:8px;";
+            title.textContent = titleText;
+            p.appendChild(title);
+            return p;
+        }
+        var left = panel("Source Mappings");
+        var middle = panel("Mapping JSON");
+        var right = panel("Imported Mappings");
+        var leftSearch = document.createElement("input");
+        leftSearch.type = "search";
+        leftSearch.placeholder = "Search... (comma keywords supported)";
+        leftSearch.style.cssText = "width:100%;box-sizing:border-box;margin-bottom:8px;background:" + inputBg + ";color:" + primaryText + ";border:1px solid " + inputBorder + ";border-radius:6px;padding:7px 9px;font-size:12px;";
+        leftSearch.style.setProperty("background", inputBg, "important");
+        leftSearch.style.setProperty("color", primaryText, "important");
+        leftSearch.style.setProperty("-webkit-text-fill-color", primaryText, "important");
+        leftSearch.style.setProperty("border-color", inputBorder, "important");
+        left.appendChild(leftSearch);
+        function uniqueValues(field) {
+            var seen = {};
+            var values = [];
+            sourceRows.forEach(function(item) {
+                var value = copyMappingNormalize(item[field] || "");
+                if (!value || seen[value]) return;
+                seen[value] = true;
+                values.push(value);
+            });
+            return values.sort(function(a, b) { return a.localeCompare(b); });
+        }
+        var filters = [];
+        var filterWrap = document.createElement("div");
+        filterWrap.style.cssText = "display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-bottom:8px;";
+        [["Cohort", "cohort"], ["Cohort Type", "cohortType"], ["Sex", "sex"], ["Activity Plan", "activityPlanText"]].forEach(function(pair) {
+            var label = document.createElement("label");
+            label.style.cssText = "display:flex;flex-direction:column;gap:3px;min-width:0;color:#9aa3b8;font-size:10px;font-weight:700;";
+            var caption = document.createElement("span");
+            caption.textContent = pair[0];
+            var select = document.createElement("select");
+            select.style.cssText = "width:100%;min-width:0;background:" + inputBg + ";color:" + primaryText + ";border:1px solid " + inputBorder + ";border-radius:5px;padding:5px 6px;font-size:11px;";
+            select.style.setProperty("background", inputBg, "important");
+            select.style.setProperty("color", primaryText, "important");
+            select.style.setProperty("-webkit-text-fill-color", primaryText, "important");
+            select.style.setProperty("border-color", inputBorder, "important");
+            var all = document.createElement("option");
+            all.value = ""; all.textContent = "All"; select.appendChild(all);
+            uniqueValues(pair[1]).forEach(function(value) {
+                var option = document.createElement("option"); option.value = value; option.textContent = value; select.appendChild(option);
+            });
+            label.appendChild(caption); label.appendChild(select); filterWrap.appendChild(label);
+            filters.push({ field: pair[1], select: select });
+        });
+        left.appendChild(filterWrap);
+        var leftControls = document.createElement("div");
+        leftControls.style.cssText = "display:flex;gap:6px;align-items:center;margin-bottom:8px;";
+        var selectAllBtn = document.createElement("button");
+        selectAllBtn.type = "button"; selectAllBtn.textContent = "Select/Deselect All";
+        selectAllBtn.style.cssText = "background:#444;color:#fff;border:0;border-radius:5px;padding:6px 9px;font-size:11px;font-weight:700;cursor:pointer;";
+        var sourceCount = document.createElement("span");
+        sourceCount.style.cssText = "margin-left:auto;color:#9aa3b8;";
+        leftControls.appendChild(selectAllBtn); leftControls.appendChild(sourceCount); left.appendChild(leftControls);
+        var leftList = document.createElement("div");
+        leftList.style.cssText = "flex:1;min-height:0;overflow:auto;border:1px solid " + listBorder + ";border-radius:6px;background:" + listBg + ";";
+        left.appendChild(leftList);
+
+        var jsonControls = document.createElement("div");
+        jsonControls.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-bottom:8px;";
+        function actionButton(text, color) {
+            var button = document.createElement("button");
+            button.type = "button"; button.textContent = text;
+            button.style.cssText = "background:" + color + ";color:#fff;border:0;border-radius:5px;padding:7px 9px;font-size:11px;font-weight:700;cursor:pointer;";
+            return button;
+        }
+        var convertBtn = actionButton("Convert to JSON", "#2f80ed");
+        var copyJsonBtn = actionButton("Copy JSON", "#39764a");
+        var pasteJsonBtn = actionButton("Paste JSON", "#5652a3");
+        var importJsonBtn = actionButton("Import JSON", "#b87822");
+        jsonControls.appendChild(convertBtn); jsonControls.appendChild(copyJsonBtn); jsonControls.appendChild(pasteJsonBtn); jsonControls.appendChild(importJsonBtn);
+        middle.appendChild(jsonControls);
+        var jsonArea = document.createElement("textarea");
+        jsonArea.setAttribute("aria-label", "Eligibility mapping JSON");
+        jsonArea.maxLength = IMPORT_MAPPING_MAX_JSON_CHARS;
+        jsonArea.readOnly = true;
+        jsonArea.spellcheck = false;
+        jsonArea.placeholder = "Convert source mappings or paste a JSON export here.";
+        jsonArea.className = "import-mapping-json-area";
+        jsonArea.style.cssText = "flex:1;min-height:0;resize:none;box-sizing:border-box;width:100%;background:" + editorBg + ";color:" + editorText + ";border:1px solid " + inputBorder + ";border-radius:8px;padding:12px;font:12px/1.55 Consolas,monospace;";
+        jsonArea.style.setProperty("background", editorBg, "important");
+        jsonArea.style.setProperty("background-color", editorBg, "important");
+        jsonArea.style.setProperty("color", editorText, "important");
+        jsonArea.style.setProperty("-webkit-text-fill-color", editorText, "important");
+        jsonArea.style.setProperty("border-color", inputBorder, "important");
+        jsonArea.style.setProperty("caret-color", editorText, "important");
+        jsonArea.style.setProperty("color-scheme", "dark");
+        if (glassTheme) {
+            jsonArea.style.backdropFilter = "blur(" + THEME_BLUR_PX + "px)";
+            jsonArea.style.webkitBackdropFilter = "blur(" + THEME_BLUR_PX + "px)";
+        }
+        var placeholderStyle = document.createElement("style");
+        placeholderStyle.textContent = ".import-mapping-json-area::placeholder { color:" + editorPlaceholder + " !important; opacity:1 !important; -webkit-text-fill-color:" + editorPlaceholder + " !important; }";
+        middle.appendChild(placeholderStyle);
+        middle.appendChild(jsonArea);
+        var jsonStatus = document.createElement("div");
+        jsonStatus.style.cssText = "min-height:18px;margin-top:6px;color:" + mutedText + ";font-size:11px;";
+        middle.appendChild(jsonStatus);
+        var rightList = document.createElement("div");
+        rightList.style.cssText = "flex:1;min-height:0;overflow:auto;border:1px solid " + listBorder + ";border-radius:6px;background:" + listBg + ";";
+        var rightEmpty = document.createElement("div");
+        rightEmpty.textContent = "Imported mappings will appear here after Import JSON.";
+        rightEmpty.style.cssText = "padding:12px;color:" + mutedText + ";line-height:1.5;";
+        rightList.appendChild(rightEmpty);
+        var rightCount = document.createElement("div");
+        rightCount.style.cssText = "margin-top:7px;color:" + mutedText + ";font-size:11px;";
+        right.appendChild(rightList); right.appendChild(rightCount);
+        var separators = [];
+        function resizer(index) {
+            var handle = document.createElement("div");
+            handle.style.cssText = "cursor:col-resize;background:" + listBorder + ";touch-action:none;user-select:none;";
+            handle.addEventListener("mousedown", function(e) {
+                if (e.button !== 0) return;
+                var startX = e.clientX;
+                var columns = [left, middle, right];
+                var startWidths = columns.map(function(el) { return el.getBoundingClientRect().width; });
+                if (startWidths.some(function(width) { return !isFinite(width) || width <= 0; })) return;
+                var previousUserSelect = document.documentElement.style.userSelect;
+                var finalWidths = null;
+                document.documentElement.style.userSelect = "none";
+                function move(ev) {
+                    var widths = copyMappingCalculatePanelWidths(startWidths, index, ev.clientX - startX);
+                    if (!widths) return;
+                    root.style.gridTemplateColumns = widths[0] + "fr 8px " + widths[1] + "fr 8px " + widths[2] + "fr";
+                    finalWidths = widths;
+                }
+                function finish() {
+                    document.removeEventListener("mousemove", move);
+                    document.removeEventListener("mouseup", finish);
+                    window.removeEventListener("blur", finish);
+                    document.documentElement.style.userSelect = previousUserSelect;
+                    if (finalWidths) {
+                        try { localStorage.setItem(STORAGE_IMPORT_MAPPING_WIDTHS, JSON.stringify(finalWidths)); } catch (err) {}
+                    }
+                }
+                document.addEventListener("mousemove", move);
+                document.addEventListener("mouseup", finish);
+                window.addEventListener("blur", finish);
+                e.preventDefault(); e.stopPropagation();
+            });
+            separators.push(handle);
+            return handle;
+        }
+        root.appendChild(left); root.appendChild(resizer(0)); root.appendChild(middle); root.appendChild(resizer(1)); root.appendChild(right);
+        var footer = document.createElement("div");
+        footer.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:10px;";
+        var cancelBtn = actionButton("Cancel", "#555");
+        var removeDuplicatesBtn = actionButton("Remove Duplicate", "#a94442");
+        removeDuplicatesBtn.disabled = true;
+        removeDuplicatesBtn.style.opacity = "0.55";
+        var confirmBtn = actionButton("Confirm Import", "#198754");
+        confirmBtn.disabled = true; confirmBtn.style.opacity = "0.55";
+        footer.appendChild(cancelBtn); footer.appendChild(removeDuplicatesBtn); footer.appendChild(confirmBtn);
+        var wrap = document.createElement("div");
+        wrap.style.cssText = "height:calc(100vh - 86px);display:flex;flex-direction:column;min-height:0;";
+        wrap.appendChild(root); wrap.appendChild(footer);
+        function updateSourceRows() {
+            var visible = sourceRowsEls.filter(function(entry) { return entry.row.style.display !== "none"; });
+            var selected = visible.filter(function(entry) { return entry.row._copyMappingCheckbox.checked; }).length;
+            sourceCount.textContent = selected + " selected | " + visible.length + "/" + sourceRows.length;
+        }
+        function applySourceFilters() {
+            sourceRowsEls.forEach(function(entry) {
+                var item = entry.item;
+                var text = [item.itemName, item.itemType, item.sex, item.cohort, item.cohortType, item.activityPlanText,
+                    item.scheduledActivityText, item.checkItemText, item.fieldType, item.fieldValue, item.operator, item.value].join(" ");
+                var shown = matchesCommaSeparatedSearch(text, leftSearch.value || "");
+                for (var i = 0; shown && i < filters.length; i++) {
+                    var expected = copyMappingNormalize(filters[i].select.value || "");
+                    if (expected && copyMappingNormalize(item[filters[i].field] || "") !== expected) shown = false;
+                }
+                entry.row.style.display = shown ? "grid" : "none";
+            });
+            updateSourceRows();
+        }
+        function renderSourceRows() {
+            leftList.innerHTML = ""; sourceRowsEls = [];
+            if (!sourceRows.length) {
+                var emptySources = document.createElement("div");
+                emptySources.textContent = "This study has no existing mappings. Paste JSON from another study to import mappings.";
+                emptySources.style.cssText = "padding:12px;color:" + mutedText + ";line-height:1.5;";
+                leftList.appendChild(emptySources);
+            }
+            sourceRows.forEach(function(item) {
+                var row = copyMappingCreateRow(item, "importSource", updateSourceRows);
+                leftList.appendChild(row); sourceRowsEls.push({ row: row, item: item });
+            });
+            applySourceFilters();
+        }
+        function updateImportButtonState() {
+            var nonempty = !!jsonArea.value.trim();
+            copyJsonBtn.disabled = !nonempty;
+            copyJsonBtn.style.opacity = nonempty ? "1" : "0.55";
+            var canImport = jsonOrigin === "pasted" && nonempty && jsonArea.value.trim() !== generatedJson.trim();
+            importJsonBtn.disabled = !canImport;
+            importJsonBtn.style.opacity = canImport ? "1" : "0.55";
+            var hasImportedDuplicates = importWasRun && importedItems.some(function(item) { return !!item.importDuplicate; });
+            removeDuplicatesBtn.disabled = !hasImportedDuplicates;
+            removeDuplicatesBtn.style.opacity = hasImportedDuplicates ? "1" : "0.55";
+            confirmBtn.disabled = importedItems.length === 0;
+            confirmBtn.style.opacity = importedItems.length ? "1" : "0.55";
+        }
+        function renderImportedRows() {
+            rightList.innerHTML = "";
+            if (!importWasRun) {
+                rightList.appendChild(rightEmpty);
+                rightCount.textContent = "";
+                updateImportButtonState();
+                return;
+            }
+            if (!importedItems.length) {
+                var none = document.createElement("div"); none.textContent = "No mappings remain.";
+                none.style.cssText = "padding:12px;color:#9aa3b8;"; rightList.appendChild(none);
+            }
+            importedItems.forEach(function(item) {
+                var row = copyMappingCreateRow(item, "stage");
+                row.title = item.importDuplicate ? "Duplicate of an existing mapping; it will still be imported if confirmed." : "";
+                row._copyMappingAction.addEventListener("click", function(e) {
+                    e.preventDefault(); e.stopPropagation();
+                    importedItems = importedItems.filter(function(other) { return other.uid !== item.uid; });
+                    renderImportedRows();
+                });
+                rightList.appendChild(row);
+            });
+            var duplicateCount = importedItems.filter(function(item) { return item.importDuplicate; }).length;
+            rightCount.textContent = importedItems.length + " mappings | " + duplicateCount + " duplicate(s) of existing rows";
+            updateImportButtonState();
+        }
+        leftSearch.addEventListener("input", applySourceFilters);
+        filters.forEach(function(filter) { filter.select.addEventListener("change", applySourceFilters); });
+        selectAllBtn.addEventListener("click", function() {
+            var visible = sourceRowsEls.filter(function(entry) { return entry.row.style.display !== "none"; });
+            var allSelected = visible.length > 0 && visible.every(function(entry) { return entry.row._copyMappingCheckbox.checked; });
+            visible.forEach(function(entry) { entry.row._copyMappingCheckbox.checked = !allSelected; });
+            updateSourceRows();
+        });
+        convertBtn.addEventListener("click", function() {
+            var selected = sourceRowsEls.filter(function(entry) { return entry.row._copyMappingCheckbox.checked; }).map(function(entry) { return entry.item; });
+            var items = selected.length ? selected : sourceRows;
+            generatedJson = JSON.stringify({ format: "clinspark-eligibility-mappings", version: 1, mappings: items.map(importMappingExportItem) }, null, 2);
+            if (generatedJson.length > IMPORT_MAPPING_MAX_JSON_CHARS) {
+                showWarningPopup("Import Mapping", "The export exceeds the 2 MB JSON limit. Select fewer source mappings and convert again.");
+                return;
+            }
+            jsonArea.value = generatedJson; jsonArea.readOnly = true; jsonOrigin = "generated"; importWasRun = false; importedItems = [];
+            jsonStatus.textContent = "Generated " + items.length + " mapping(s). Select rows to export a subset, or leave none selected to export all.";
+            renderImportedRows();
+        });
+        copyJsonBtn.addEventListener("click", async function() {
+            if (!jsonArea.value.trim()) return;
+            try {
+                await navigator.clipboard.writeText(jsonArea.value);
+                jsonStatus.textContent = "JSON copied to clipboard.";
+            } catch (err) {
+                jsonArea.focus(); jsonArea.select();
+                var copied = false; try { copied = document.execCommand("copy"); } catch (copyErr) {}
+                jsonStatus.textContent = copied ? "JSON copied to clipboard." : "Clipboard copy was blocked; select and copy the JSON manually.";
+            }
+        });
+        pasteJsonBtn.addEventListener("click", async function() {
+            var text = "";
+            try { text = await navigator.clipboard.readText(); } catch (err) {}
+            jsonOrigin = "pasted"; importWasRun = false; importedItems = [];
+            if (text) {
+                jsonArea.value = text; jsonArea.readOnly = true; jsonStatus.textContent = "Pasted JSON. Click Import JSON to validate and preview it.";
+            } else {
+                jsonArea.value = ""; jsonArea.readOnly = false; jsonArea.placeholder = "Paste JSON here with Ctrl+V, then click Import JSON.";
+                jsonArea.focus(); jsonStatus.textContent = "Clipboard read was unavailable. Paste the JSON into this panel.";
+            }
+            renderImportedRows(); updateImportButtonState();
+        });
+        jsonArea.addEventListener("input", function() {
+            if (jsonOrigin === "pasted") {
+                importWasRun = false; importedItems = [];
+                jsonStatus.textContent = "JSON edited. Click Import JSON to validate and preview it.";
+                renderImportedRows();
+            }
+            updateImportButtonState();
+        });
+        importJsonBtn.addEventListener("click", function() {
+            if (jsonOrigin !== "pasted" || jsonArea.value.trim() === generatedJson.trim()) return;
+            var parsed = importMappingParseJSON(jsonArea.value);
+            if (parsed.error) { jsonStatus.textContent = parsed.error; showWarningPopup("Import Mapping", parsed.error); return; }
+            importedItems = parsed.items;
+            importMappingApplyDuplicateFlags(importedItems, sourceRows);
+            importWasRun = true;
+            jsonArea.readOnly = true;
+            jsonStatus.textContent = "Imported and validated " + importedItems.length + " mapping(s). Red outlines indicate an existing duplicate.";
+            renderImportedRows();
+        });
+        cancelBtn.addEventListener("click", function() { if (IMPORT_MAPPING_POPUP_REF) IMPORT_MAPPING_POPUP_REF.close(); });
+        confirmBtn.addEventListener("click", function() {
+            if (!importedItems.length) return;
+            var items = importedItems.map(function(item) { return importMappingExportItem(item); });
+            if (IMPORT_MAPPING_POPUP_REF) IMPORT_MAPPING_POPUP_REF.close();
+            importMappingStartRun(items);
+        });
+        removeDuplicatesBtn.addEventListener("click", function() {
+            if (!importWasRun) return;
+            var previousCount = importedItems.length;
+            importedItems = importedItems.filter(function(item) { return !item.importDuplicate; });
+            var removedCount = previousCount - importedItems.length;
+            if (!removedCount) return;
+            jsonStatus.textContent = "Removed " + removedCount + " duplicate mapping(s) from Imported Mappings.";
+            renderImportedRows();
+        });
+        IMPORT_MAPPING_POPUP_REF = createPopup({ title: "Import Mapping", content: wrap, width: "100vw", maxWidth: "100vw", height: "100vh", maxHeight: "100vh", onClose: function() { placeholderStyle.remove(); IMPORT_MAPPING_POPUP_REF = null; } });
+        if (IMPORT_MAPPING_POPUP_REF && IMPORT_MAPPING_POPUP_REF.element) {
+            IMPORT_MAPPING_POPUP_REF.element.style.top = "0"; IMPORT_MAPPING_POPUP_REF.element.style.left = "0";
+            IMPORT_MAPPING_POPUP_REF.element.style.transform = "none"; IMPORT_MAPPING_POPUP_REF.element.style.borderRadius = "0";
+        }
+        renderSourceRows(); renderImportedRows();
+    }
+
+    function importMappingCreateStatusPanel(items, onStop) {
+        var panel = document.createElement("div");
+        panel.style.cssText = "position:fixed;left:18px;bottom:18px;z-index:1000000;width:470px;max-height:65vh;display:flex;flex-direction:column;background:#111;color:#fff;border:1px solid #444;border-radius:9px;box-shadow:0 12px 35px rgba(0,0,0,0.45);font-family:system-ui,-apple-system,Segoe UI,Roboto,Arial;font-size:12px;";
+        var header = document.createElement("div");
+        header.style.cssText = "padding:8px 10px;border-bottom:1px solid #333;font-weight:800;cursor:move;user-select:none;";
+        header.textContent = "Import Mapping Progress";
+        var summary = document.createElement("div");
+        summary.style.cssText = "padding:8px 12px;color:#cdd3e1;border-bottom:1px solid #252525;";
+        var list = document.createElement("div");
+        list.style.cssText = "overflow:auto;max-height:48vh;";
+        var actions = document.createElement("div");
+        actions.style.cssText = "display:flex;padding:9px 10px;border-top:1px solid #333;justify-content:flex-end;gap:8px;";
+        function button(text, color) {
+            var b = document.createElement("button");
+            b.type = "button"; b.textContent = text;
+            b.style.cssText = "background:" + color + ";color:#fff;border:0;border-radius:5px;padding:7px 11px;font-size:11px;font-weight:700;cursor:pointer;";
+            return b;
+        }
+        var stopBtn = button("Stop Import", "#a94442");
+        var retryBtn = button("Retry Failed Item", "#b87822");
+        var continueBtn = button("Continue / Skip", "#555");
+        retryBtn.style.display = "none";
+        continueBtn.style.display = "none";
+        actions.appendChild(stopBtn); actions.appendChild(retryBtn); actions.appendChild(continueBtn);
+        var rows = items.map(function(item, index) {
+            var row = document.createElement("div");
+            row.style.cssText = "padding:8px 10px;border-bottom:1px solid #252525;";
+            row.textContent = String(index + 1) + ". Pending - " + item.itemType + " " + item.itemName;
+            list.appendChild(row);
+            return row;
+        });
+        panel.appendChild(header); panel.appendChild(summary); panel.appendChild(list); panel.appendChild(actions);
+        document.body.appendChild(panel);
+        var stopped = false;
+        var pendingDecisionCleanup = null;
+        stopBtn.addEventListener("click", function() { if (typeof onStop === "function") onStop(); });
+        header.addEventListener("mousedown", function(e) {
+            var rect = panel.getBoundingClientRect();
+            var startX = e.clientX, startY = e.clientY, startLeft = rect.left, startTop = rect.top;
+            panel.style.right = "auto"; panel.style.bottom = "auto";
+            function move(ev) {
+                panel.style.left = Math.max(0, Math.min(window.innerWidth - panel.offsetWidth, startLeft + ev.clientX - startX)) + "px";
+                panel.style.top = Math.max(0, Math.min(window.innerHeight - panel.offsetHeight, startTop + ev.clientY - startY)) + "px";
+            }
+            function up() { document.removeEventListener("mousemove", move); document.removeEventListener("mouseup", up); window.removeEventListener("blur", up); }
+            document.addEventListener("mousemove", move); document.addEventListener("mouseup", up); window.addEventListener("blur", up);
+            e.preventDefault();
+        });
+        function refreshSummary() {
+            var count = function(value) { return rows.filter(function(row) { return row._status === value; }).length; };
+            summary.textContent = "Total: " + rows.length + " | Success: " + count("Success") + " | Failed: " + count("Failed") + " | Skipped: " + count("Skipped");
+        }
+        function update(index, status, detail) {
+            if (stopped) return;
+            rows[index]._status = status;
+            rows[index].style.color = status === "Success" ? "#8ff0a4" : (status === "Failed" ? "#ff9b9b" : (status === "Skipped" ? "#ffd479" : "#fff"));
+            rows[index].textContent = String(index + 1) + ". " + status + " - " + items[index].itemType + " " + items[index].itemName + (detail ? " | " + detail : "");
+            refreshSummary();
+        }
+        function askDecision(index, detail) {
+            if (stopped) return Promise.resolve("stop");
+            return new Promise(function(resolve) {
+                retryBtn.style.display = "inline-block";
+                continueBtn.style.display = "inline-block";
+                retryBtn.textContent = "Retry Failed Item";
+                continueBtn.textContent = "Continue / Skip";
+                summary.textContent += " | Choose how to handle item " + String(index + 1) + (detail ? ": " + detail : "");
+                function cleanup(choice) {
+                    if (pendingDecisionCleanup === cleanup) pendingDecisionCleanup = null;
+                    retryBtn.removeEventListener("click", onRetry);
+                    continueBtn.removeEventListener("click", onContinue);
+                    retryBtn.style.display = "none";
+                    continueBtn.style.display = "none";
+                    refreshSummary();
+                    resolve(choice);
+                }
+                function onRetry() { cleanup("retry"); }
+                function onContinue() { cleanup("continue"); }
+                retryBtn.addEventListener("click", onRetry);
+                continueBtn.addEventListener("click", onContinue);
+                pendingDecisionCleanup = cleanup;
+            });
+        }
+        function finish(text) {
+            if (stopped) return;
+            stopBtn.disabled = true;
+            actions.style.display = "none";
+            summary.textContent = text;
+        }
+        function stop() {
+            if (stopped) return;
+            stopped = true;
+            if (pendingDecisionCleanup) pendingDecisionCleanup("stop");
+            if (panel.parentNode) panel.remove();
+        }
+        refreshSummary();
+        return { update: update, askDecision: askDecision, finish: finish, stop: stop, panel: panel };
+    }
+    function importMappingPersistRun(run) {
+        try { sessionStorage.setItem(STORAGE_IMPORT_MAPPING_RUN, JSON.stringify(run)); return true; }
+        catch (err) { copyMappingLog("unable to persist import progress: " + String(err)); return false; }
+    }
+    function importMappingReadRun() {
+        try {
+            var raw = sessionStorage.getItem(STORAGE_IMPORT_MAPPING_RUN);
+            var run = raw ? JSON.parse(raw) : null;
+            if (!run || run.version !== 1 || !Array.isArray(run.items) || run.items.length > IMPORT_MAPPING_MAX_ITEMS) return null;
+            if (!Array.isArray(run.statuses) || run.statuses.length !== run.items.length || typeof run.index !== "number") return null;
+            run.autoRefreshes = run.autoRefreshes && typeof run.autoRefreshes === "object" ? run.autoRefreshes : {};
+            return run;
+        } catch (err) { return null; }
+    }
+    function importMappingReleaseRunner() {
+        try { delete window[IMPORT_MAPPING_RUNNER_LOCK]; } catch (e) { window[IMPORT_MAPPING_RUNNER_LOCK] = false; }
+    }
+    function importMappingCreateCancelState() {
+        var resolveCancel;
+        var state = { requested: false, saving: false };
+        state.promise = new Promise(function(resolve) { resolveCancel = resolve; });
+        state.resolve = function() {
+            if (!resolveCancel) return;
+            resolveCancel({ cancelled: true });
+            resolveCancel = null;
+        };
+        return state;
+    }
+    function importMappingAwaitCancelable(promise, cancel) {
+        return cancel ? Promise.race([Promise.resolve(promise), cancel.promise]) : Promise.resolve(promise);
+    }
+    function importMappingRunWithStatus(run) {
+        var cancel = importMappingCreateCancelState();
+        var status = null;
+        status = importMappingCreateStatusPanel(run.items, function() {
+            if (!window.confirm("Stop Import Mapping now? No further mappings will be processed. If the current item's save has already started, it may finish. You can verify the table before starting another import.")) return;
+            cancel.requested = true;
+            try { sessionStorage.removeItem(STORAGE_IMPORT_MAPPING_RUN); } catch (e) {}
+            copyMappingRemoveManualPrompt();
+            cancel.resolve();
+            status.stop();
+        });
+        importMappingRunLoop(run, status, cancel);
+    }
+    async function importMappingCountExistingKey(item) {
+        var key = importMappingDuplicateKey(item);
+        var fetched = await copyMappingFetchListRows();
+        if (fetched) {
+            var count = 0;
+            Object.keys(fetched).forEach(function(id) { if (fetched[id].duplicateKey === key) count++; });
+            return count;
+        }
+        var rows = await copyMappingCollectRows();
+        return rows.reduce(function(count, row) { return count + (importMappingDuplicateKey(row) === key ? 1 : 0); }, 0);
+    }
+    function importMappingWithTimeout(promise, timeoutMs, detail, cancelPromise) {
+        return new Promise(function(resolve) {
+            var settled = false;
+            var timer = setTimeout(function() {
+                if (settled) return;
+                settled = true;
+                resolve({ ok: false, timeout: true, detail: detail });
+            }, timeoutMs);
+            Promise.resolve(promise).then(function(value) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve(value);
+            }).catch(function(err) {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve({ ok: false, detail: String(err && err.message ? err.message : err) });
+            });
+            if (cancelPromise) {
+                cancelPromise.then(function(result) {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    resolve(result || { cancelled: true });
+                });
+            }
+        });
+    }
+    async function importMappingCountExistingKeySafely(item) {
+        var result = await importMappingWithTimeout(importMappingCountExistingKey(item), 15000, "Timed out reading current mappings");
+        return result && typeof result === "number" ? result : null;
+    }
+    async function importMappingOpenSaveModal() {
+        var modalAlreadyOpen = copyMappingModalRoot();
+        if (modalAlreadyOpen) await copyMappingCloseModalAfterSubmit();
+        var addButton = await waitForSelector("a#addEligButton", 10000);
+        if (!addButton) return { ok: false, timeout: true, detail: "Add Item button did not load" };
+        addButton.click();
+        var deadline = Date.now() + 30000;
+        while (Date.now() < deadline) {
+            if (copyMappingModalRoot()) return { ok: true };
+            await sleep(200);
+        }
+        return { ok: false, timeout: true, detail: "Save Item modal did not load within 30 seconds" };
+    }
+    async function importMappingApplyItem(item, progress, cancel) {
+        function isCancelled() { return !!(cancel && cancel.requested); }
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        var opened = await importMappingOpenSaveModal();
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        if (!opened.ok) return opened;
+        await sleep(250);
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        var ok = await copyMappingSetSelectByText("select#eligibilityItemRef", item.itemName, 0.72);
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        if (!ok) return { ok: false, detail: "Eligibility item not found: " + item.itemName };
+        var sexSel = copyMappingModalQuery("select#sexOption");
+        if (sexSel && item.sex && !(await copyMappingSetSelectByText("select#sexOption", item.sex, 0.8))) {
+            return { ok: false, detail: "Sex option not found: " + item.sex };
+        }
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        if (item.cohort && !(await copyMappingSetCohorts(item.cohort))) return { ok: false, detail: "Cohort not found: " + item.cohort };
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        if (item.outOfRange && !(await copyMappingSetOutOfRange(item.outOfRange))) return { ok: false, detail: "Out of Range option not found" };
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        ok = await copyMappingSetSelectByText("select#activityPlan", item.activityPlanText, 0.72);
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        if (!ok) return { ok: false, detail: "Activity Plan not found: " + item.activityPlanText };
+        if (progress) progress("Matching Scheduled Activity and Check Item");
+        var ctx = {
+            formId: "", saId: "", itemRefId: "", codeListItemId: "", labTestId: item.fieldType === "Lab Test" ? "imported-lab" : "",
+            comparator: item.operator || "", value: item.value || "", planId: "", sourceItem: null,
+            labTestCode: item.labTestCode || copyMappingLabCode(item.labTestText || ""),
+            labTestName: item.labTestName || item.labTestText || "", codeListText: item.fieldType === "Code List" ? item.fieldValue : ""
+        };
+        var planResult = await copyMappingResolvePlanTargets(ctx, item, progress, isCancelled);
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        if (!planResult.ok) return planResult;
+        var cohortTypeRes = await copyMappingSetCohortType(item.cohortType || "");
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        if (!cohortTypeRes.ok) return { ok: false, detail: cohortTypeRes.detail };
+        var detail = "";
+        if (item.fieldType === "Lab Test" || planResult.kind === "lab") {
+            if (!item.labTestText && !item.labTestName && !item.labTestCode) return { ok: false, detail: "JSON has no Lab Test name/code for this Check Item" };
+            var labResult = await copyMappingConfigureLabTest(item, ctx, progress, isCancelled);
+            if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+            if (!labResult.ok) return labResult;
+            detail = labResult.detail || "";
+        } else {
+            var valueResult = await copyMappingApplyComparatorAndValue(item, ctx, progress, isCancelled);
+            if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+            if (!valueResult.ok) return valueResult;
+        }
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped before saving" };
+        if (progress) progress("Saving mapping");
+        if (cancel) cancel.saving = true;
+        var saved = await copyMappingSubmitModalForm(item, cohortTypeRes.value, isCancelled);
+        if (cancel) cancel.saving = false;
+        if (isCancelled()) return { ok: false, cancelled: true, detail: "Import stopped by user" };
+        if (!saved.ok) {
+            saved.timeout = /timed?\s*out|timeout/i.test(saved.detail || "");
+            return saved;
+        }
+        await copyMappingCloseModalAfterSubmit();
+        saved.detail = "Added" + (detail ? " | " + detail : "");
+        return saved;
+    }
+    async function importMappingRunLoop(run, status, cancel) {
+        try {
+            if (run.reloading) {
+                run.reloading = false;
+                copyMappingLog("resuming pending import after automatic page refresh at item " + String(run.index + 1));
+            }
+            while (run.index < run.items.length) {
+                if (cancel && cancel.requested) break;
+                var index = run.index;
+                var item = run.items[index];
+                if (run.statuses[index] === "Success" || run.statuses[index] === "Skipped") {
+                    status.update(index, run.statuses[index], "Restored progress");
+                    run.index++; importMappingPersistRun(run); continue;
+                }
+                if (run.attemptStarted && run.attemptIndex === index && run.baselineCount !== null && run.baselineCount !== undefined) {
+                    var currentCount = await importMappingAwaitCancelable(importMappingCountExistingKeySafely(item), cancel);
+                    if (cancel && cancel.requested) break;
+                    if (currentCount !== null && currentCount > run.baselineCount) {
+                        run.statuses[index] = "Success";
+                        status.update(index, "Success", "Detected in Eligibility list after reload/retry");
+                        run.index++; run.attemptStarted = false; run.baselineCount = null;
+                        importMappingPersistRun(run); continue;
+                    }
+                } else {
+                    run.attemptIndex = index;
+                    run.baselineCount = await importMappingAwaitCancelable(importMappingCountExistingKeySafely(item), cancel);
+                    if (cancel && cancel.requested) break;
+                    run.attemptStarted = true;
+                    if (!importMappingPersistRun(run)) throw new Error("Could not save retry state; import stopped safely.");
+                }
+                run.statuses[index] = "Running";
+                status.update(index, "Running", "Opening Save Item modal");
+                importMappingPersistRun(run);
+                var result;
+                var applying = importMappingApplyItem(item, function(message) {
+                    if (!cancel || !cancel.requested) status.update(index, "Running", message);
+                }, cancel);
+                try {
+                    result = await importMappingWithTimeout(
+                        applying,
+                        120000,
+                        "Timed out while loading or saving the mapping",
+                        cancel && cancel.promise
+                    );
+                }
+                catch (err) { result = { ok: false, detail: String(err && err.message ? err.message : err) }; }
+                if (cancel && cancel.requested) {
+                    if (cancel.saving) {
+                        try { await applying; } catch (e) {}
+                    }
+                    break;
+                }
+                if (result.ok) {
+                    run.statuses[index] = "Success"; status.update(index, "Success", result.detail || "Added");
+                    run.index++; run.attemptStarted = false; run.baselineCount = null;
+                    importMappingPersistRun(run); await copyMappingResetListFilters("after import " + String(index + 1)); await sleep(500); continue;
+                }
+                if (result.timeout && !run.autoRefreshes[String(index)]) {
+                    run.autoRefreshes[String(index)] = 1;
+                    run.reloading = true;
+                    run.statuses[index] = "Running";
+                    if (!importMappingPersistRun(run)) throw new Error("Could not save refresh state; import stopped safely.");
+                    copyMappingLog("timeout on item " + String(index + 1) + "; refreshing once and retrying same item");
+                    importMappingReleaseRunner();
+                    location.reload();
+                    return;
+                }
+                run.statuses[index] = "Failed";
+                status.update(index, "Failed", result.detail || "Import failed");
+                await copyMappingCloseModalAfterSubmit();
+                importMappingPersistRun(run);
+                var choice = await status.askDecision(index, result.detail || "Import failed");
+                if ((cancel && cancel.requested) || choice === "stop") break;
+                if (choice === "retry") {
+                    run.statuses[index] = "Pending";
+                    status.update(index, "Pending", "Retry requested");
+                    importMappingPersistRun(run);
+                    continue;
+                }
+                run.statuses[index] = "Skipped";
+                status.update(index, "Skipped", "User continued");
+                run.index++; run.attemptStarted = false; run.baselineCount = null;
+                importMappingPersistRun(run);
+            }
+            if (cancel && cancel.requested) {
+                try { sessionStorage.removeItem(STORAGE_IMPORT_MAPPING_RUN); } catch (e) {}
+                await copyMappingCloseModalAfterSubmit();
+                status.stop();
+                return;
+            }
+            try { sessionStorage.removeItem(STORAGE_IMPORT_MAPPING_RUN); } catch (e) {}
+            status.finish("Import complete: " + run.statuses.filter(function(value) { return value === "Success"; }).length + " added, " +
+                run.statuses.filter(function(value) { return value === "Skipped"; }).length + " skipped.");
+        } catch (err) {
+            if (cancel && cancel.requested) {
+                try { sessionStorage.removeItem(STORAGE_IMPORT_MAPPING_RUN); } catch (e) {}
+                try { await copyMappingCloseModalAfterSubmit(); } catch (closeErr) {}
+                status.stop();
+                return;
+            }
+            copyMappingLog("import run stopped: " + String(err));
+            status.finish("Import paused safely: " + String(err && err.message ? err.message : err));
+            showWarningPopup("Import Mapping", "The import paused safely. Fix the issue and reload this page to resume the pending item.\n" + String(err && err.message ? err.message : err));
+        } finally {
+            if (!run.reloading) importMappingReleaseRunner();
+        }
+    }
+    function importMappingStartRun(items) {
+        if (sessionStorage.getItem(STORAGE_IMPORT_MAPPING_RUN)) {
+            showWarningPopup("Import Mapping", "A previous Import Mapping run is pending. Reload the Eligibility page to resume or continue it before starting another.");
+            return;
+        }
+        if (window[IMPORT_MAPPING_RUNNER_LOCK]) {
+            showWarningPopup("Import Mapping", "An Import Mapping run is already active in this tab.");
+            return;
+        }
+        var run = { version: 1, items: items, index: 0, statuses: items.map(function() { return "Pending"; }), autoRefreshes: {}, attemptStarted: false, baselineCount: null };
+        if (!importMappingPersistRun(run)) {
+            showWarningPopup("Import Mapping", "Unable to persist import progress in this tab. Nothing was started.");
+            return;
+        }
+        window[IMPORT_MAPPING_RUNNER_LOCK] = true;
+        importMappingRunWithStatus(run);
+    }
+    async function runImportMapping() {
+        if (!copyMappingIsEligibilityPage()) {
+            var targetHost = location.hostname === "cenexeltest.clinspark.com" ? "https://cenexeltest.clinspark.com" : "https://cenexel.clinspark.com";
+            showWrongPagePopup("Import Mapping", ELIGIBILITY_LIST_PATH, location.pathname, targetHost + ELIGIBILITY_LIST_PATH);
+            return;
+        }
+        if (sessionStorage.getItem(STORAGE_IMPORT_MAPPING_RUN)) {
+            showWarningPopup("Import Mapping", "A pending import is already saved. Reload this Eligibility page to resume it first.");
+            return;
+        }
+        if (window[IMPORT_MAPPING_SCAN_LOCK]) return;
+        window[IMPORT_MAPPING_SCAN_LOCK] = true;
+        var loading = null;
+        try {
+            loading = importMappingCreateLoadingPopup();
+            loading.update("Checking table filters before scanning Eligibility mappings...");
+            await copyMappingResetListFilters("before collecting Import Mapping sources");
+            loading.update("Scanning the Eligibility table...");
+            var rows = await importMappingCollectRowsForScan();
+            loading.update(rows.length
+                ? "Found " + rows.length + " mapping(s). Opening Save Item to collect dropdown options..."
+                : "No existing mappings found. Continuing to collect Save Item dropdown options...");
+            var options = await copyMappingCollectModalOptions();
+            if (!options.modalOpened) throw new Error("Could not open the Eligibility Management - Save Item modal to collect its dropdown data.");
+            loading.update("Dropdown options collected. Preparing the selection panel...");
+            await sleep(150);
+            loading.close();
+            loading = null;
+            importMappingShowPanel(rows, options);
+        } catch (err) {
+            showWarningPopup("Import Mapping", String(err && err.message ? err.message : err));
+        } finally {
+            if (loading) loading.close();
+            try { delete window[IMPORT_MAPPING_SCAN_LOCK]; } catch (e) { window[IMPORT_MAPPING_SCAN_LOCK] = false; }
+        }
+    }
+    async function importMappingResumePendingRun() {
+        if (!copyMappingIsEligibilityPage() || window[IMPORT_MAPPING_RUNNER_LOCK]) return;
+        var run = importMappingReadRun();
+        if (!run) return;
+        window[IMPORT_MAPPING_RUNNER_LOCK] = true;
+        await waitForClearMappingTableReady(20000);
+        if (sessionStorage.getItem(STORAGE_IMPORT_MAPPING_RUN)) importMappingRunWithStatus(run);
+        else importMappingReleaseRunner();
+    }
+    setTimeout(function() { importMappingResumePendingRun(); }, 1200);
 
     //==========================
     // RUN SUBJECT ELIGIBILITY FEATURE
@@ -59048,6 +60923,14 @@
         importEligBtn.onmouseenter = function() { this.style.background = "#4a37a0"; };
         importEligBtn.onmouseleave = function() { this.style.background = "#5b43c7"; };
 
+        var incExcCleanerBtn = importEligBtn.cloneNode(false);
+        incExcCleanerBtn.type = "button";
+        incExcCleanerBtn.textContent = "INC/EXC Cleaner";
+        incExcCleanerBtn.addEventListener("click", function() {
+            if (window.IncExcCleaner) window.IncExcCleaner.open({ createPopup: createPopup });
+            else showWarningPopup("INC/EXC Cleaner", "The document cleaner is unavailable. Reload the extension and this page, then try again.");
+        });
+
         var clearMappingBtn = document.createElement("button");
         clearMappingBtn.textContent = "Clear Mapping";
         clearMappingBtn.style.background = "#c0392b";
@@ -59079,6 +60962,14 @@
             COPY_MAPPING_CANCELLED = false;
             await runCopyMapping();
         });
+
+        var importMappingBtn = copyMappingBtn.cloneNode(false);
+        importMappingBtn.type = "button";
+        importMappingBtn.textContent = "Import Mapping";
+        importMappingBtn.style.filter = "";
+        importMappingBtn.onmouseenter = function() { this.style.filter = "brightness(0.88)"; };
+        importMappingBtn.onmouseleave = function() { this.style.filter = ""; };
+        importMappingBtn.addEventListener("click", function() { runImportMapping(); });
 
         var parseStudyEventBtn = document.createElement("button");
         parseStudyEventBtn.textContent = "Parse Study Event";
@@ -59432,7 +61323,7 @@
 
         // Apply glassmorphism theme to all panel buttons if glass theme is active
         if (glass) {
-            var allPanelBtns = [svcBtn, runBarcodeBtn, pullLabBarcodeBtn, labPanelsBuilderBtn, saBuilderBtn, importFromLibBtn, codeListFormatterBtn, archiveUpdateFormsBtn, editFormsBtn, copyFormsBtn, copyAPlanBtn, searchMethodsBtn, formalExpressionEditorBtn, parseDeviationBtn, bplBtn, segmentBuilderBtn, aprBtn, importEligBtn, clearMappingBtn, copyMappingBtn, findFormAndEventsBtn, parseMethodBtn, openEligBtn, subjectEligBtn, parseStudyEventBtn, parseFormsBtn, formPreviewBtn, editStudyEventsBtn, pauseBtn, clearLogsBtn, toggleLogsBtn, downloadDtsBtn, printBarcodesBtn, autoResaverBtn, editItemRefBtn];
+            var allPanelBtns = [svcBtn, runBarcodeBtn, pullLabBarcodeBtn, labPanelsBuilderBtn, saBuilderBtn, importFromLibBtn, codeListFormatterBtn, archiveUpdateFormsBtn, editFormsBtn, copyFormsBtn, copyAPlanBtn, searchMethodsBtn, formalExpressionEditorBtn, parseDeviationBtn, bplBtn, segmentBuilderBtn, aprBtn, importEligBtn, incExcCleanerBtn, clearMappingBtn, copyMappingBtn, findFormAndEventsBtn, parseMethodBtn, openEligBtn, subjectEligBtn, parseStudyEventBtn, parseFormsBtn, formPreviewBtn, editStudyEventsBtn, pauseBtn, clearLogsBtn, toggleLogsBtn, downloadDtsBtn, printBarcodesBtn, autoResaverBtn, editItemRefBtn];
             for (var gi = 0; gi < allPanelBtns.length; gi++) {
                 var gb = allPanelBtns[gi];
                 gb.className = "ie-btn-primary";
@@ -59467,8 +61358,10 @@
             { el: formalExpressionEditorBtn, id: "Formal Expression Editor" },
             { el: parseDeviationBtn, id: "Parse Deviation" },
             { el: importEligBtn, id: "Import I/E" },
+            { el: incExcCleanerBtn, id: "INC/EXC Cleaner" },
             { el: clearMappingBtn, id: "Clear Mapping" },
             { el: copyMappingBtn, id: "Copy Mapping" },
+            { el: importMappingBtn, id: "Import Mapping" },
             { el: findFormAndEventsBtn, id: "Find Form & Events" },
             { el: parseMethodBtn, id: "Item Method Forms" },
             { el: openEligBtn, id: "Cohort Eligibility" },

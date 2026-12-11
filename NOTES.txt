@@ -32,7 +32,34 @@ Recommended update workflow
 6. Submit for review and publish after approval.
 
 Current extension version
-4.7.0
+4.7.36
+
+Release notes
+- PLAP Builder adds segment-scoped Paste SE and Undo SE controls. Paste SE requires a study event copied from the Study Events list, confirms before replacing form events, and preserves per-form undo state.
+- PLAP Builder preserves untouched blank Pre/Post-Window fields during existing-form updates and adds a Timepoint Offset field. Randomization-plan offsets are inferred from each row's Example Time and Timepoint relative to its Reference Activity; unavailable values are left untouched.
+- The Time Relative to Segment fields now show the displayed Timepoint minus its Timepoint Offset, keeping the base offset separate from the offset field.
+- Copy Mapping panel resizing now tracks pointer movement from the drag start, clamps adjacent panel widths, and ignores invalid saved widths.
+- Added Import Mapping with versioned JSON export/paste, duplicate highlighting, editable imported-list removal, and item-level retry/continue handling. Slow modal/save operations refresh and retry once before prompting.
+- Registered Import Mapping in the panel button catalog so it appears in the Eligibility dropdown for both default and previously saved menu layouts.
+- Restyled Import Mapping's JSON editor and panels with readable forced text/background contrast and theme-aware glassmorphism surfaces.
+- Import Mapping can now start on an empty Eligibility table, allowing a new study to receive mappings pasted from JSON.
+- Import Mapping now shows an animated progress popup while it resets filters, scans table rows, and collects Save Item options; explicit empty-table results skip the long readiness wait and repeated clicks are ignored during scanning.
+- The exact ClinSpark message “No eligibility mappings exist for filter” now short-circuits the Import Mapping scan immediately, even if a stale DataTables processing indicator is visible.
+- Import Mapping now collects rows whose Copy action is unavailable or disabled, as well as rows with an active Copy link.
+- Import Mapping can remove only duplicate rows from the imported staging panel, and enables that action only when duplicates are present.
+- Check Item matching now selects a unique exact item-code match even when fuzzy text scores are low; ambiguous exact-code matches still require user choice.
+- Import Mapping progress now includes a confirmed Stop Import control that clears pending progress and ends further item processing.
+- Exact Check Item matching also recognizes Inclusion/Exclusion identifiers such as INC001 and EXC001.
+- Added INC/EXC Cleaner to the Eligibility dropdowns in Production, Test, CRC fallback, and Validation. It reads PDF and DOCX files locally, extracts ordered criteria with population labels and nested list formatting, and copies Inclusion and Exclusion sections separately.
+- Bundled PDF.js 5.4.394 for local PDF text extraction. Scanned PDFs without a text layer report that OCR is unavailable; document contents are not uploaded or logged.
+- Cleaner now preserves numeric and arbitrary letter-prefix/number criterion IDs, displays inclusion/exclusion labels in copied and on-screen results, and disambiguates IDs by population without changing their original casing.
+- Improved the INC/EXC Cleaner file picker with a high-contrast responsive card, clearer format/size guidance, and stronger disabled/enabled Process states.
+- Refined the cleaner panel with a custom accessible file chooser, selected-file feedback, focused progress/error states, and consistent criterion result cards.
+- Reworked the INC/EXC Cleaner input and result cards with a restrained charcoal palette to match the extension's dark popup without high-glare white surfaces.
+- Corrected protocol-style introduction and subsection handling, joined PDF line wraps instead of generating extra criteria, and attached unparenthesized lettered subcriteria to their parent.
+- INC/EXC Cleaner filters repeated PDF headers/footers and marked footnote blocks, stops at numbered non-eligibility chapters, and copies nested items with inherited IDs such as MC3a and MC5ga.
+- Set the cleaner's PDF.js verbosity to errors so non-fatal TrueType hint warnings do not clutter the extension console; document read failures still surface in the cleaner.
+- Improved cross-protocol parsing: generic “Eligibility Criteria” headings no longer imply inclusion, additional population-specific inclusion headings are recognized, same-level numbered entries remain peers, and wrapped criterion text/page footers no longer truncate sections or create phantom items. Nested bullets retain inherited IDs through deeper list levels.
 
 Content script mapping
 - ClinSpark Automator.js -> https://cenexel.clinspark.com/*

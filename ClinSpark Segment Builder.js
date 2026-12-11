@@ -5,8 +5,13 @@
     var SB_PANEL_ID = "clinsparkSegmentBuilder";
     var SB_PROGRESS_ID = "clinsparkSegmentBuilderProgress";
     var SB_RUN_KEY = "activityPlanState.segmentBuilder.run";
+    var SB_PROGRESS_POSITION_KEY = "activityPlanState.segmentBuilder.progressPosition";
     var SB_COUNTER = 0;
     var SB_MAX_WAIT = 20000;
+    var SB_SAVE_WAIT = 150000;
+    var SB_ACTIVE_TASK_DEADLINE = 0;
+    var SB_RUN_ACTIVE = false;
+    var SB_OFFSET_LIMITS = { days: 999, hours: 99, minutes: 99, seconds: 99 };
 
     function sbSleep(ms) {
         return new Promise(function(resolve) { setTimeout(resolve, ms); });
@@ -123,11 +128,66 @@
                 result.seconds = Number(shortClock[3]);
             }
         }
-        result.days = Math.min(200, Math.max(0, result.days));
-        result.hours = Math.min(23, Math.max(0, result.hours));
-        result.minutes = Math.min(59, Math.max(0, result.minutes));
-        result.seconds = Math.min(59, Math.max(0, result.seconds));
+        result.days = Math.min(SB_OFFSET_LIMITS.days, Math.max(0, result.days));
+        result.hours = Math.min(SB_OFFSET_LIMITS.hours, Math.max(0, result.hours));
+        result.minutes = Math.min(SB_OFFSET_LIMITS.minutes, Math.max(0, result.minutes));
+        result.seconds = Math.min(SB_OFFSET_LIMITS.seconds, Math.max(0, result.seconds));
         return result;
+    }
+
+    function sbParseNewSegmentLine(raw) {
+        var line = String(raw || "").trim();
+        var emptyOffset = { days: 0, hours: 0, minutes: 0, seconds: 0 };
+        var separator = line.lastIndexOf("=");
+        if (separator < 0) return { name: line, offset: emptyOffset };
+
+        var suffix = line.slice(separator + 1).replace(/\s+/g, "");
+        if (!suffix || !/^(?:\d+[dhms])+$/i.test(suffix)) {
+            return { name: line, offset: emptyOffset };
+        }
+
+        var name = line.slice(0, separator).trim();
+        if (!name) return { error: "Add a segment name before the offset." };
+        var offset = { days: 0, hours: 0, minutes: 0, seconds: 0 };
+        var seen = Object.create(null);
+        var tokenPattern = /(\d+)([dhms])/ig;
+        var match;
+        while ((match = tokenPattern.exec(suffix))) {
+            var unit = match[2].toLowerCase();
+            if (seen[unit]) return { error: "Each offset unit can appear only once per segment." };
+            seen[unit] = true;
+            var value = Number(match[1]);
+            var key = unit === "d" ? "days" : unit === "h" ? "hours" : unit === "m" ? "minutes" : "seconds";
+            if (!Number.isSafeInteger(value) || value > SB_OFFSET_LIMITS[key]) {
+                return { error: key.charAt(0).toUpperCase() + key.slice(1) + " must be from 0 to " + SB_OFFSET_LIMITS[key] + "." };
+            }
+            offset[key] = value;
+        }
+        return { name: name, offset: offset };
+    }
+
+    function sbNameKey(name) {
+        return String(name || "").trim().replace(/\s+/g, " ").toLowerCase();
+    }
+
+    function sbDuplicateNameList(segments) {
+        var counts = Object.create(null);
+        segments.forEach(function(item) {
+            if (item.deleted) return;
+            var key = sbNameKey(item.name);
+            if (key) counts[key] = (counts[key] || 0) + 1;
+        });
+        var duplicates = [];
+        var reported = Object.create(null);
+        segments.forEach(function(item) {
+            if (item.deleted) return;
+            var key = sbNameKey(item.name);
+            if (key && counts[key] > 1 && !reported[key]) {
+                reported[key] = true;
+                duplicates.push(String(item.name || "").trim());
+            }
+        });
+        return duplicates;
     }
 
     function sbOffsetKey(offset) {
@@ -257,7 +317,7 @@
         title.textContent = "New Segments";
         title.style.cssText = "font-weight:700;margin-bottom:10px;";
         var help = document.createElement("div");
-        help.textContent = "Enter one segment name per line.";
+        help.textContent = "Enter one segment per line. Add an optional offset after '=' (for example: Period 1 Day 1=1d10h).";
         help.style.cssText = "font-size:12px;color:#aaa;margin-bottom:8px;";
         var textarea = document.createElement("textarea");
         textarea.maxLength = 5000;
@@ -270,16 +330,27 @@
         actions.style.cssText = "display:flex;justify-content:flex-end;gap:8px;margin-top:10px;";
         actions.appendChild(sbButton("Cancel", "#333", function() { backdrop.remove(); }));
         actions.appendChild(sbButton("Add", "#168a72", function() {
-            var names = textarea.value.split(/\r?\n/).map(function(name) { return name.trim(); }).filter(Boolean);
-            if (!names.length) {
+            var lines = textarea.value.split(/\r?\n/).map(function(line, index) {
+                return { raw: line.trim(), number: index + 1 };
+            }).filter(function(line) { return !!line.raw; });
+            if (!lines.length) {
                 error.textContent = "Enter at least one segment name.";
                 return;
             }
-            if (names.some(function(name) { return name.length > 200; })) {
-                error.textContent = "Segment names must be 200 characters or fewer.";
-                return;
+            var segments = [];
+            for (var i = 0; i < lines.length; i++) {
+                var parsed = sbParseNewSegmentLine(lines[i].raw);
+                if (parsed.error) {
+                    error.textContent = "Line " + lines[i].number + ": " + parsed.error;
+                    return;
+                }
+                if (!parsed.name || parsed.name.length > 200) {
+                    error.textContent = "Line " + lines[i].number + ": segment names must contain 1 to 200 characters.";
+                    return;
+                }
+                segments.push(parsed);
             }
-            onAdd(names);
+            onAdd(segments);
             backdrop.remove();
         }));
         card.appendChild(title);
@@ -328,6 +399,13 @@
         search.placeholder = "Search segments...";
         search.style.cssText = "flex:1;min-width:0;padding:8px;border:1px solid #444;border-radius:4px;background:#222;color:#fff;font-size:13px;";
         search.addEventListener("input", function() { state.search = search.value; renderList(); });
+        var deleteAllButton = sbButton("Delete All", "#8b3030", function() {
+            if (!state.segments.length) return;
+            var allDeleted = state.segments.every(function(item) { return !!item.deleted; });
+            state.segments.forEach(function(item) { item.deleted = !allDeleted; });
+            deleteAllButton.textContent = allDeleted ? "Delete All" : "Undo Delete All";
+            renderAll();
+        });
         var sortButton = sbButton("Sort by offset", "#315b78", function() {
             state.sortByOffset = !state.sortByOffset;
             sortButton.textContent = state.sortByOffset ? "Clear sort" : "Sort by offset";
@@ -337,13 +415,13 @@
         sortButton.title = "Sort from lowest to highest offset";
         var newButton = sbButton("New", "#168a72", function() {
             if (!saveConfig(true)) return;
-            sbShowNewDialog(function(names) {
-                names.forEach(function(name) {
+            sbShowNewDialog(function(newSegments) {
+                newSegments.forEach(function(newSegment) {
                     SB_COUNTER += 1;
                     var item = {
                         key: "new-" + Date.now() + "-" + SB_COUNTER,
-                        id: null, existing: false, name: name, enforce: false, archived: false,
-                        offset: { days: 0, hours: 0, minutes: 0, seconds: 0 }, deleted: false
+                        id: null, existing: false, name: newSegment.name, enforce: false, archived: false,
+                        offset: newSegment.offset, deleted: false
                     };
                     state.segments.push(item);
                     state.selectedKey = item.key;
@@ -352,6 +430,7 @@
             });
         });
         listTools.appendChild(search);
+        listTools.appendChild(deleteAllButton);
         listTools.appendChild(sortButton);
         listTools.appendChild(newButton);
         var listGridColumns = window.innerWidth < 1000
@@ -367,8 +446,11 @@
         });
         var list = document.createElement("div");
         list.style.cssText = "flex:1;min-height:0;overflow:auto;padding:8px;";
+        var duplicateNotice = document.createElement("div");
+        duplicateNotice.style.cssText = "display:none;padding:8px 10px;border-bottom:1px solid #663b3b;background:#321f1f;color:#ffaaaa;font-size:11px;line-height:1.4;";
         listPanel.appendChild(listHeader);
         listPanel.appendChild(listTools);
+        listPanel.appendChild(duplicateNotice);
         listPanel.appendChild(list);
 
         var divider = document.createElement("div");
@@ -418,7 +500,9 @@
                 confirmButton.disabled = true;
                 confirmButton.textContent = "Starting...";
                 backdrop.remove();
-                sbRunChanges(state.segments);
+                sbRunChanges(state.segments).catch(function(error) {
+                    sbShowMessage("Segment Builder", error.message || String(error));
+                });
             } catch (error) {
                 sbShowMessage("Check configuration", error.message || String(error));
             }
@@ -445,6 +529,7 @@
             var scrollTop = list.scrollTop;
             list.innerHTML = "";
             list.appendChild(columnHeader);
+            updateDuplicateNotice();
             var query = sbNormalize(state.search);
             var visibleSegments = state.segments.map(function(item, index) {
                 return { item: item, index: index };
@@ -530,6 +615,20 @@
             list.scrollTop = scrollTop;
         }
 
+        function updateDuplicateNotice() {
+            var duplicates = sbDuplicateNameList(state.segments);
+            if (!duplicates.length) {
+                duplicateNotice.style.display = "none";
+                duplicateNotice.textContent = "";
+                deleteAllButton.textContent = state.segments.length && state.segments.every(function(item) { return !!item.deleted; })
+                    ? "Undo Delete All"
+                    : "Delete All";
+                return;
+            }
+            duplicateNotice.style.display = "block";
+            duplicateNotice.textContent = "Duplicate active segment names: " + duplicates.join(", ") + ". Rename or mark one for removal before confirming.";
+        }
+
         function addConfigField(labelText, value, max, parent) {
             var wrap = document.createElement("label");
             wrap.style.cssText = "display:flex;flex-direction:column;gap:5px;min-width:0;color:#bbb;font-size:12px;";
@@ -558,7 +657,7 @@
                 return false;
             }
             var keys = ["days", "hours", "minutes", "seconds"];
-            var limits = { days: 200, hours: 23, minutes: 59, seconds: 59 };
+            var limits = SB_OFFSET_LIMITS;
             var offset = {};
             for (var i = 0; i < keys.length; i++) {
                 var key = keys[i];
@@ -586,10 +685,14 @@
                 configBody.appendChild(blank);
                 return;
             }
-            configHeader.textContent = item.existing ? (item.deleted ? "Existing Segment - Marked for Removal" : "Existing Segment") : "New Segment";
+            configHeader.textContent = item.existing
+                ? (item.deleted ? "Existing Segment - Marked for Removal" : "Existing Segment")
+                : (item.deleted ? "New Segment - Marked for Removal" : "New Segment");
             if (item.deleted) {
                 var deletedInfo = document.createElement("div");
-                deletedInfo.textContent = "This segment is marked for removal. Use its X button to undo the selection.";
+                deletedInfo.textContent = item.existing
+                    ? "This segment is marked for removal. Use its X button to undo the selection."
+                    : "This new segment will not be created. Use Delete All to restore marked segments, or X to remove it from the list.";
                 deletedInfo.style.cssText = "padding:12px;border:1px solid #744a98;border-radius:5px;background:#261b30;color:#d6a7ff;font-size:13px;line-height:1.5;";
                 configBody.appendChild(deletedInfo);
                 configInputs = null;
@@ -604,6 +707,10 @@
             nameInput.maxLength = 200;
             nameInput.value = item.name;
             nameInput.style.cssText = "box-sizing:border-box;width:100%;padding:9px;border:1px solid #444;border-radius:4px;background:#222;color:#fff;font-size:13px;";
+            nameInput.addEventListener("input", function() {
+                item.name = nameInput.value;
+                updateDuplicateNotice();
+            });
             nameLabel.appendChild(nameInput);
             configBody.appendChild(nameLabel);
             configInputs.name = nameInput;
@@ -627,10 +734,10 @@
             configBody.appendChild(offsetTitle);
             var offsetGrid = document.createElement("div");
             offsetGrid.style.cssText = "display:grid;grid-template-columns:repeat(2,minmax(90px,1fr));gap:10px;max-width:430px;";
-            configInputs.offset.days = addConfigField("Days (0-200)", item.offset.days, 200, offsetGrid);
-            configInputs.offset.hours = addConfigField("Hours (0-23)", item.offset.hours, 23, offsetGrid);
-            configInputs.offset.minutes = addConfigField("Minutes (0-59)", item.offset.minutes, 59, offsetGrid);
-            configInputs.offset.seconds = addConfigField("Seconds (0-59)", item.offset.seconds, 59, offsetGrid);
+            configInputs.offset.days = addConfigField("Days (0-999)", item.offset.days, SB_OFFSET_LIMITS.days, offsetGrid);
+            configInputs.offset.hours = addConfigField("Hours (0-99)", item.offset.hours, SB_OFFSET_LIMITS.hours, offsetGrid);
+            configInputs.offset.minutes = addConfigField("Minutes (0-99)", item.offset.minutes, SB_OFFSET_LIMITS.minutes, offsetGrid);
+            configInputs.offset.seconds = addConfigField("Seconds (0-99)", item.offset.seconds, SB_OFFSET_LIMITS.seconds, offsetGrid);
             configBody.appendChild(offsetGrid);
 
             var actionRow = document.createElement("div");
@@ -670,12 +777,16 @@
             if (!item.name || !item.name.trim() || item.name.length > 200) {
                 return "Every segment needs a name of 1 to 200 characters.";
             }
-            if (!Number.isInteger(offset.days) || offset.days < 0 || offset.days > 200 ||
-                !Number.isInteger(offset.hours) || offset.hours < 0 || offset.hours > 23 ||
-                !Number.isInteger(offset.minutes) || offset.minutes < 0 || offset.minutes > 59 ||
-                !Number.isInteger(offset.seconds) || offset.seconds < 0 || offset.seconds > 59) {
+            if (!Number.isInteger(offset.days) || offset.days < 0 || offset.days > SB_OFFSET_LIMITS.days ||
+                !Number.isInteger(offset.hours) || offset.hours < 0 || offset.hours > SB_OFFSET_LIMITS.hours ||
+                !Number.isInteger(offset.minutes) || offset.minutes < 0 || offset.minutes > SB_OFFSET_LIMITS.minutes ||
+                !Number.isInteger(offset.seconds) || offset.seconds < 0 || offset.seconds > SB_OFFSET_LIMITS.seconds) {
                 return "Offsets must use whole numbers within the allowed ranges.";
             }
+        }
+        var duplicateNames = sbDuplicateNameList(segments);
+        if (duplicateNames.length) {
+            return "Segment names must be unique. Resolve duplicates: " + duplicateNames.join(", ") + ".";
         }
         return "";
     }
@@ -693,18 +804,38 @@
         return null;
     }
 
+    function sbSaveTimeoutError() {
+        var error = new Error("ClinSpark save did not finish within 2.5 minutes.");
+        error.code = "SB_SAVE_TIMEOUT";
+        return error;
+    }
+
     async function sbSaveModal(root) {
         var save = sbFindSaveButton(root);
         if (!save) throw new Error("The modal Save button was not found.");
         save.click();
-        var end = Date.now() + SB_MAX_WAIT;
+        var end = SB_ACTIVE_TASK_DEADLINE || (Date.now() + SB_SAVE_WAIT);
         while (Date.now() < end) {
             if (!root.isConnected || !sbVisible(root)) return;
-            await sbSleep(150);
+            var error = root.querySelector(".alert-danger, .has-error .help-block");
+            if (error && sbVisible(error) && sbText(error)) throw new Error(sbText(error));
+            await sbSleep(300);
         }
-        var error = root.querySelector(".alert-danger, .has-error .help-block");
-        var message = sbText(error);
-        throw new Error(message || "ClinSpark did not close the form after saving.");
+        throw sbSaveTimeoutError();
+    }
+
+    async function sbCancelModal(root) {
+        if (!root) return false;
+        var cancel = root.querySelector(".modal-footer [data-dismiss='modal']") ||
+            root.querySelector("[data-dismiss='modal']");
+        if (!cancel || cancel.disabled) return false;
+        cancel.click();
+        var end = Date.now() + 5000;
+        while (Date.now() < end) {
+            if (!root.isConnected || !sbVisible(root)) return true;
+            await sbSleep(100);
+        }
+        return !root.isConnected || !sbVisible(root);
     }
 
     function sbRowById(id) {
@@ -749,7 +880,6 @@
                 return null;
             }, "the delete confirmation");
             confirmButton.click();
-            await sbWaitFor(function() { return !sbRowById(item.id); }, "the segment to be deleted", 30000);
             return;
         }
         var archiveLink = sbGetRowActionLink(row, "archive");
@@ -779,14 +909,30 @@
         var modal = nameInput.closest(".modal") || nameInput.closest("#ajaxModal") || nameInput.form || nameInput.parentElement;
         var enforce = modal.querySelector("#enforceDataCollectionOrder");
         if (!enforce) throw new Error("The enforce-order field was not found.");
+        var offsetChanged = !item.original || !item.original.offset ||
+            !sbSameOffset(item.offset, item.original.offset);
+        var offsetFields = ["days", "hours", "minutes", "seconds"];
+        var offsetInputs = [];
+        if (offsetChanged) {
+            for (var i = 0; i < offsetFields.length; i++) {
+                var field = offsetFields[i];
+                var input = modal.querySelector('[name="offset.' + field + '"]');
+                if (!input) {
+                    var modalClosed = await sbCancelModal(modal);
+                    throw new Error("Offset controls are not available in the Update Segment modal, so the offset change was not saved." +
+                        (modalClosed ? "" : " Close the edit modal before continuing."));
+                }
+                offsetInputs.push(input);
+            }
+        }
         sbSetValue(nameInput, item.name);
         sbSetChecked(enforce, item.enforce);
-        var offsetFields = ["days", "hours", "minutes", "seconds"];
-        for (var i = 0; i < offsetFields.length; i++) {
-            var field = offsetFields[i];
-            var input = modal.querySelector('[name="offset.' + field + '"]');
-            if (!input) throw new Error("The " + field + " offset field was not found.");
-            sbSetValue(input, item.offset[field]);
+        if (offsetChanged) {
+            for (var oi = 0; oi < offsetFields.length; oi++) {
+                var offsetField = offsetFields[oi];
+                if (offsetInputs[oi].type === "number") offsetInputs[oi].max = String(SB_OFFSET_LIMITS[offsetField]);
+                sbSetValue(offsetInputs[oi], item.offset[offsetField]);
+            }
         }
         var reason = modal.querySelector("#reasonForChange");
         if (reason) sbSetValue(reason, "Updating segment");
@@ -812,15 +958,10 @@
         for (var i = 0; i < fields.length; i++) {
             var input = modal.querySelector('[name="offset.' + fields[i] + '"]');
             if (!input) throw new Error("The " + fields[i] + " offset field was not found.");
+            if (input.type === "number") input.max = String(SB_OFFSET_LIMITS[fields[i]]);
             sbSetValue(input, item.offset[fields[i]]);
         }
         await sbSaveModal(modal);
-        await sbWaitFor(function() {
-            var table = document.querySelector("table");
-            return table && Array.prototype.some.call(table.querySelectorAll("tbody tr"), function(row) {
-                return sbText(row).indexOf(item.name) !== -1;
-            });
-        }, "the new segment to appear in the table", 30000);
     }
 
     function sbSaveRun(run) {
@@ -838,14 +979,15 @@
 
     function sbCreateTasks(segments) {
         var tasks = [];
+        // Remove old names first, then rename existing segments before creating new ones.
         segments.forEach(function(item) {
-            if (item.existing && item.deleted) tasks.push({ type: "delete", item: item, status: "Pending", error: "" });
+            if (item.existing && item.deleted && !item.archived) tasks.push({ type: "delete", item: item, status: "Pending", error: "", automaticRetries: 0 });
         });
         segments.forEach(function(item) {
-            if (item.existing && !item.deleted && sbIsEdited(item)) tasks.push({ type: "edit", item: item, status: "Pending", error: "" });
+            if (item.existing && !item.deleted && sbIsEdited(item)) tasks.push({ type: "edit", item: item, status: "Pending", error: "", automaticRetries: 0 });
         });
         segments.forEach(function(item) {
-            if (!item.existing && !item.deleted) tasks.push({ type: "create", item: item, status: "Pending", error: "" });
+            if (!item.existing && !item.deleted) tasks.push({ type: "create", item: item, status: "Pending", error: "", automaticRetries: 0 });
         });
         return tasks;
     }
@@ -855,6 +997,70 @@
         return action + ": " + (task.item.name || "(Unnamed segment)");
     }
 
+    function sbCreatePrerequisiteError(task, tasks) {
+        if (task.type !== "create") return "";
+        var requestedName = sbNameKey(task.item.name);
+        for (var i = 0; i < tasks.length; i++) {
+            var prerequisite = tasks[i];
+            var releasedName = "";
+            if (prerequisite.type === "delete") {
+                releasedName = sbNameKey(prerequisite.item.name);
+            } else if (prerequisite.type === "edit" && prerequisite.item.original) {
+                releasedName = sbNameKey(prerequisite.item.original.name);
+            }
+            if (releasedName === requestedName && prerequisite.status !== "Completed") {
+                return "Not attempted because the existing segment name has not been released by its preceding removal or update.";
+            }
+        }
+        return "";
+    }
+
+    function sbReadProgressPosition() {
+        try {
+            var position = JSON.parse(localStorage.getItem(SB_PROGRESS_POSITION_KEY) || "null");
+            if (position && Number.isFinite(position.left) && Number.isFinite(position.top)) return position;
+        } catch (e) {}
+        return null;
+    }
+
+    function sbSaveProgressPosition(panel) {
+        try {
+            var rect = panel.getBoundingClientRect();
+            localStorage.setItem(SB_PROGRESS_POSITION_KEY, JSON.stringify({ left: rect.left, top: rect.top }));
+        } catch (e) {}
+    }
+
+    function sbStartFreshFromRun(run, progressPanel) {
+        var savedRun = sbLoadRun();
+        var runIsFinished = run && Array.isArray(run.tasks) &&
+            !SB_RUN_ACTIVE && Number(run.currentIndex) >= run.tasks.length &&
+            run.tasks.some(function(task) { return task.status === "Failed"; });
+        var savedRunMatches = !savedRun || !!(run && Array.isArray(savedRun.tasks) &&
+            savedRun.startedAt === run.startedAt &&
+            Number(savedRun.currentIndex) === Number(run.currentIndex) &&
+            savedRun.tasks.length === run.tasks.length &&
+            Number(savedRun.currentIndex) >= savedRun.tasks.length &&
+            savedRun.tasks.some(function(task) { return task.status === "Failed"; }));
+        if (!runIsFinished || !savedRunMatches) {
+            sbShowMessage("Segment Builder", "This failed run is still active or has changed. Wait for it to finish, then try again.");
+            return;
+        }
+        try {
+            sessionStorage.removeItem(SB_RUN_KEY);
+            if (sessionStorage.getItem(SB_RUN_KEY) !== null) {
+                throw new Error("The saved run could not be cleared.");
+            }
+        } catch (error) {
+            sbShowMessage("Segment Builder", "Could not clear the saved failed run. No new run was started.");
+            return;
+        }
+        var editor = document.getElementById(SB_PANEL_ID);
+        if (editor) editor.remove();
+        if (progressPanel && progressPanel.parentNode) progressPanel.remove();
+        SB_ACTIVE_TASK_DEADLINE = 0;
+        sbStart();
+    }
+
     function sbShowProgress(run) {
         var old = document.getElementById(SB_PROGRESS_ID);
         if (old) old.remove();
@@ -862,16 +1068,85 @@
         panel.id = SB_PROGRESS_ID;
         panel.style.cssText = "position:fixed;left:16px;bottom:16px;z-index:999999;width:min(440px,calc(100vw - 32px));max-height:48vh;display:flex;flex-direction:column;overflow:hidden;background:#171717;color:#eee;border:1px solid #444;border-radius:8px;box-shadow:0 10px 36px rgba(0,0,0,.55);font:12px system-ui,-apple-system,Segoe UI,sans-serif;";
         var heading = document.createElement("div");
-        heading.textContent = "Segment Builder - Progress";
-        heading.style.cssText = "padding:9px 12px;background:#222;border-bottom:1px solid #333;font-weight:700;";
+        heading.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:12px;padding:7px 9px 7px 12px;background:#222;border-bottom:1px solid #333;font-weight:700;cursor:move;touch-action:none;user-select:none;";
+        var headingText = document.createElement("span");
+        headingText.textContent = "Segment Builder - Progress";
+        var closeButton = document.createElement("button");
+        closeButton.type = "button";
+        closeButton.textContent = "X";
+        closeButton.title = "Hide status panel; the saved run remains";
+        closeButton.setAttribute("aria-label", "Close status panel");
+        closeButton.style.cssText = "flex:0 0 auto;width:24px;height:24px;padding:0;border:1px solid #555;border-radius:4px;background:#333;color:#eee;font-size:12px;font-weight:700;cursor:pointer;";
+        closeButton.addEventListener("click", function(event) {
+            event.stopPropagation();
+            panel.remove();
+        });
+        heading.appendChild(headingText);
+        heading.appendChild(closeButton);
         var summary = document.createElement("div");
         summary.style.cssText = "display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:8px;border-bottom:1px solid #333;text-align:center;color:#ddd;font-size:11px;";
         var list = document.createElement("div");
         list.style.cssText = "min-height:70px;overflow:auto;padding:7px;";
+        var footer = document.createElement("div");
+        footer.style.cssText = "display:none;justify-content:flex-end;gap:8px;padding:8px;border-top:1px solid #333;background:#1d1d1d;";
+        var retryButton = sbButton("Retry Failed Save", "#a85722", function() {
+            if (!SB_RUN_ACTIVE) {
+                sbRetryFailed(run, progressHandle).catch(function(error) {
+                    sbShowMessage("Segment Builder", error.message || String(error));
+                });
+            }
+        });
+        retryButton.style.cssText += "min-height:32px;";
+        var startFreshButton = sbButton("Start Fresh", "#385b6a", function() {
+            sbStartFreshFromRun(run, panel);
+        });
+        startFreshButton.style.cssText += "min-height:32px;";
+        startFreshButton.title = "Clear this run's local status and start a new selection; no server changes are undone.";
+        footer.appendChild(retryButton);
+        footer.appendChild(startFreshButton);
         panel.appendChild(heading);
         panel.appendChild(summary);
         panel.appendChild(list);
+        panel.appendChild(footer);
         document.body.appendChild(panel);
+
+        var savedPosition = sbReadProgressPosition();
+        if (savedPosition) {
+            panel.style.left = Math.max(0, Math.min(window.innerWidth - panel.offsetWidth, savedPosition.left)) + "px";
+            panel.style.top = Math.max(0, Math.min(window.innerHeight - panel.offsetHeight, savedPosition.top)) + "px";
+            panel.style.right = "auto";
+            panel.style.bottom = "auto";
+        }
+
+        heading.addEventListener("pointerdown", function(event) {
+            if (event.target === closeButton || closeButton.contains(event.target) || event.button !== 0) return;
+            event.preventDefault();
+            var rect = panel.getBoundingClientRect();
+            var startX = event.clientX;
+            var startY = event.clientY;
+            var startLeft = rect.left;
+            var startTop = rect.top;
+            panel.style.left = startLeft + "px";
+            panel.style.top = startTop + "px";
+            panel.style.right = "auto";
+            panel.style.bottom = "auto";
+            if (heading.setPointerCapture) heading.setPointerCapture(event.pointerId);
+            function move(moveEvent) {
+                var maxLeft = Math.max(0, window.innerWidth - panel.offsetWidth);
+                var maxTop = Math.max(0, window.innerHeight - panel.offsetHeight);
+                panel.style.left = Math.max(0, Math.min(maxLeft, startLeft + moveEvent.clientX - startX)) + "px";
+                panel.style.top = Math.max(0, Math.min(maxTop, startTop + moveEvent.clientY - startY)) + "px";
+            }
+            function stop() {
+                heading.removeEventListener("pointermove", move);
+                heading.removeEventListener("pointerup", stop);
+                heading.removeEventListener("pointercancel", stop);
+                sbSaveProgressPosition(panel);
+            }
+            heading.addEventListener("pointermove", move);
+            heading.addEventListener("pointerup", stop);
+            heading.addEventListener("pointercancel", stop);
+        });
 
         function update() {
             var scrollTop = list.scrollTop;
@@ -882,6 +1157,11 @@
                 if (task.status === "Completed") completed++;
                 if (task.status === "Failed") failed++;
             });
+            var finishedWithFailures = failed > 0 && !SB_RUN_ACTIVE && Number(run.currentIndex) >= total;
+            footer.style.display = finishedWithFailures ? "flex" : "none";
+            retryButton.disabled = !finishedWithFailures;
+            startFreshButton.disabled = !finishedWithFailures;
+            retryButton.textContent = "Retry Failed Save" + (failed > 1 ? " (" + failed + ")" : "");
             var elapsed = Math.max(0, Math.floor(((run.finishedAt || Date.now()) - run.startedAt) / 1000));
             var duration = Math.floor(elapsed / 60) + "m " + (elapsed % 60) + "s";
             summary.innerHTML = "";
@@ -923,8 +1203,9 @@
             }
             list.scrollTop = scrollTop;
         }
+        var progressHandle = { element: panel, update: update };
         update();
-        return { element: panel, update: update };
+        return progressHandle;
     }
 
     async function sbRunChanges(segments) {
@@ -948,50 +1229,109 @@
     }
 
     async function sbRunQueue(run, progress) {
-        if (!progress || !progress.element || !progress.element.isConnected) progress = sbShowProgress(run);
+        if (SB_RUN_ACTIVE) return;
+        if (!progress) progress = sbShowProgress(run);
+        SB_RUN_ACTIVE = true;
         var timer = window.setInterval(progress.update, 1000);
         try {
             if (run.inFlight >= 0 && run.inFlight < run.tasks.length) {
-                var inflight = run.tasks[run.inFlight];
+                var inFlightIndex = run.inFlight;
+                var inflight = run.tasks[inFlightIndex];
                 if (await sbTaskLooksApplied(inflight, run.initialIds || [])) {
                     inflight.status = "Completed";
                     inflight.error = "";
-                    run.currentIndex = Math.max(run.currentIndex, run.inFlight + 1);
-                    run.inFlight = -1;
-                    sbSaveRun(run);
-                    progress.update();
+                    run.currentIndex = Math.max(run.currentIndex, inFlightIndex + 1);
+                } else {
+                    run.currentIndex = Math.min(run.currentIndex, inFlightIndex);
                 }
+                run.inFlight = -1;
+                sbSaveRun(run);
+                progress.update();
             }
             while (run.currentIndex < run.tasks.length) {
                 var index = run.currentIndex;
                 var task = run.tasks[index];
+                if (task.status === "Completed") {
+                    run.currentIndex = index + 1;
+                    continue;
+                }
+                var prerequisiteError = sbCreatePrerequisiteError(task, run.tasks);
+                if (prerequisiteError) {
+                    task.status = "Failed";
+                    task.error = prerequisiteError;
+                    run.currentIndex = index + 1;
+                    run.inFlight = -1;
+                    sbSaveRun(run);
+                    progress.update();
+                    continue;
+                }
                 run.inFlight = index;
                 task.status = "Pending";
                 task.error = "";
                 sbSaveRun(run);
                 progress.update();
+                SB_ACTIVE_TASK_DEADLINE = Date.now() + SB_SAVE_WAIT;
+                var shouldRefresh = false;
                 try {
-                    if (task.type === "delete") await sbProcessDelete(task.item);
-                    else if (task.type === "edit") await sbProcessEdit(task.item);
-                    else await sbProcessCreate(task.item);
+                    await sbWaitForServerIdle();
+                    if (!await sbTaskLooksApplied(task, run.initialIds || [])) {
+                        if (task.type === "delete") await sbProcessDelete(task.item);
+                        else if (task.type === "edit") await sbProcessEdit(task.item);
+                        else await sbProcessCreate(task.item);
+                        await sbWaitForTaskApplied(task, run.initialIds || []);
+                    }
                     task.status = "Completed";
                 } catch (error) {
-                    task.status = "Failed";
-                    task.error = String(error && error.message ? error.message : error);
+                    if (await sbTaskLooksApplied(task, run.initialIds || [])) {
+                        task.status = "Completed";
+                        task.error = "";
+                    } else if (error && error.code === "SB_SAVE_TIMEOUT" && Number(task.automaticRetries || 0) < 1) {
+                        task.automaticRetries = Number(task.automaticRetries || 0) + 1;
+                        task.status = "Retrying";
+                        task.error = "Save timed out; refreshing before one automatic retry.";
+                        run.currentIndex = index;
+                        run.inFlight = index;
+                        shouldRefresh = true;
+                    } else {
+                        task.status = "Failed";
+                        task.error = String(error && error.message ? error.message : error);
+                        run.currentIndex = index + 1;
+                        run.inFlight = -1;
+                        if (Number(task.automaticRetries || 0) > 0 && !task.refreshedAfterRetryFailure) {
+                            task.refreshedAfterRetryFailure = true;
+                            shouldRefresh = true;
+                        }
+                    }
+                } finally {
+                    SB_ACTIVE_TASK_DEADLINE = 0;
                 }
-                run.currentIndex = index + 1;
-                run.inFlight = -1;
                 sbSaveRun(run);
                 progress.update();
+                if (shouldRefresh) {
+                    window.location.reload();
+                    return;
+                }
+                if (task.status === "Completed") {
+                    run.currentIndex = index + 1;
+                    run.inFlight = -1;
+                    sbSaveRun(run);
+                }
             }
         } finally {
             window.clearInterval(timer);
+            SB_ACTIVE_TASK_DEADLINE = 0;
+            SB_RUN_ACTIVE = false;
+            progress.update();
         }
         run.finishedAt = Date.now();
         run.inFlight = -1;
-        sbSaveRun(run);
         progress.update();
-        try { sessionStorage.removeItem(SB_RUN_KEY); } catch (e) {}
+        if (run.tasks.some(function(task) { return task.status === "Failed"; })) {
+            sbSaveRun(run);
+        } else {
+            try { sessionStorage.removeItem(SB_RUN_KEY); } catch (e) {}
+        }
+        progress.update();
     }
 
     function sbOnSegmentPage() {
@@ -999,7 +1339,30 @@
             /^\/secure\/crfdesign\/activityplans\/list\/segment\/\d+\/?$/.test(location.pathname);
     }
 
+    function sbIsServerProcessing() {
+        var busyElements = document.querySelectorAll('[aria-busy="true"], .fa-spinner.fa-spin, .spinner, .blockUI, .loading');
+        for (var i = 0; i < busyElements.length; i++) {
+            if (busyElements[i].closest("#" + SB_PROGRESS_ID) || busyElements[i].closest("#" + SB_PANEL_ID)) continue;
+            if (sbVisible(busyElements[i])) return true;
+        }
+        var dialogs = document.querySelectorAll(".modal, [role='dialog'], #ajaxModal");
+        for (var j = 0; j < dialogs.length; j++) {
+            if (!sbVisible(dialogs[j])) continue;
+            if (/processing\s+(?:update|request)|please wait|loading/i.test(sbText(dialogs[j]))) return true;
+        }
+        return false;
+    }
+
+    async function sbWaitForServerIdle() {
+        var end = SB_ACTIVE_TASK_DEADLINE || (Date.now() + SB_SAVE_WAIT);
+        while (sbIsServerProcessing()) {
+            if (Date.now() >= end) throw sbSaveTimeoutError();
+            await sbSleep(500);
+        }
+    }
+
     async function sbTaskLooksApplied(task, initialIds) {
+        if (sbIsServerProcessing()) return false;
         if (task.type === "delete") {
             if (!sbRowById(task.item.id)) return true;
             try {
@@ -1033,17 +1396,55 @@
         return false;
     }
 
+    async function sbWaitForTaskApplied(task, initialIds) {
+        var end = SB_ACTIVE_TASK_DEADLINE || (Date.now() + SB_SAVE_WAIT);
+        while (Date.now() < end) {
+            if (await sbTaskLooksApplied(task, initialIds)) return;
+            await sbSleep(500);
+        }
+        throw sbSaveTimeoutError();
+    }
+
+    async function sbRetryFailed(run, progress) {
+        if (SB_RUN_ACTIVE || !run || !Array.isArray(run.tasks)) return;
+        var firstRetryIndex = -1;
+        run.tasks.forEach(function(task, index) {
+            if (task.status === "Completed") return;
+            if (task.status === "Failed" || task.status === "Pending" || task.status === "Retrying") {
+                if (firstRetryIndex < 0) firstRetryIndex = index;
+                task.status = "Pending";
+                task.error = "";
+                task.automaticRetries = 0;
+                task.refreshedAfterRetryFailure = false;
+            }
+        });
+        if (firstRetryIndex < 0) return;
+        run.currentIndex = firstRetryIndex;
+        run.inFlight = -1;
+        run.finishedAt = 0;
+        sbSaveRun(run);
+        progress.update();
+        await sbRunQueue(run, progress);
+    }
+
     async function sbResumeRun() {
         if (!sbOnSegmentPage()) return;
         var run = sbLoadRun();
-        if (!run || !Array.isArray(run.tasks) || run.currentIndex >= run.tasks.length) return;
+        if (!run || !Array.isArray(run.tasks)) return;
+        if (run.currentIndex >= run.tasks.length) {
+            if (run.tasks.some(function(task) { return task.status === "Failed"; })) {
+                sbShowProgress(run);
+            } else {
+                try { sessionStorage.removeItem(SB_RUN_KEY); } catch (e) {}
+            }
+            return;
+        }
         await sbWaitFor(function() {
             return document.getElementById("addSegmentButton") && document.querySelector("table tbody");
         }, "the Segment table");
         await sbSleep(900);
         var progress = sbShowProgress(run);
-        await sbSleep(500);
-        sbRunQueue(run, progress);
+        await sbRunQueue(run, progress);
     }
 
     function sbStart() {
@@ -1053,9 +1454,16 @@
         }
         if (document.getElementById(SB_PANEL_ID)) return;
         var pendingRun = sbLoadRun();
-        if (pendingRun && Array.isArray(pendingRun.tasks) && pendingRun.currentIndex < pendingRun.tasks.length) {
-            sbShowMessage("Segment Builder", "A segment update is already in progress in this tab.");
-            return;
+        if (pendingRun && Array.isArray(pendingRun.tasks)) {
+            if (SB_RUN_ACTIVE || pendingRun.currentIndex < pendingRun.tasks.length) {
+                sbShowMessage("Segment Builder", "A segment update is already in progress in this tab.");
+                return;
+            }
+            if (pendingRun.tasks.some(function(task) { return task.status === "Failed"; })) {
+                sbShowProgress(pendingRun);
+                return;
+            }
+            try { sessionStorage.removeItem(SB_RUN_KEY); } catch (e) {}
         }
         var addButton = document.getElementById("addSegmentButton");
         if (!addButton) {

@@ -1,0 +1,32 @@
+# Local protocol documents can contain confidential study information.
+*.pdf
+*.doc
+*.docx
+
+# Generated Chrome Web Store release archives; keep the source files instead.
+ClinSpark Extension *.zip
+
+# Local dependencies, caches, build output, and test coverage.
+node_modules/
+.cache/
+build/
+dist/
+coverage/
+
+# Local environment/secrets files. Keep shareable templates trackable.
+.env
+.env.*
+!.env.example
+
+# Logs, temporary files, editor swaps, and operating-system metadata.
+*.log
+npm-debug.log*
+yarn-debug.log*
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+Desktop.ini
