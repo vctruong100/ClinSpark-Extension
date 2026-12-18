@@ -52,6 +52,22 @@ test("recognizes common inclusion and exclusion heading variants", () => {
     );
 });
 
+test("does not treat prose after eligibility headings as population labels or criteria", () => {
+    const result = parseText([
+        "1. Inclusion Criteria: Enrollment in the study is based on the criteria listed in this section.",
+        "2. Inclusion Criteria: 1. Participants are within the permitted age range.",
+        "2. Exclusion Criteria: Refer to section 5.3 for the exclusion requirements.",
+        "1. Participant has a disqualifying medical condition."
+    ].join("\n"));
+
+    assert.deepEqual(result.inclusion.map((item) => item.number), ["1"]);
+    assert.deepEqual(result.inclusion.map((item) => item.population), [""]);
+    assert.match(result.inclusion[0].text, /within the permitted age range/);
+    assert.deepEqual(result.exclusion.map((item) => item.number), ["1"]);
+    assert.equal(result.exclusion[0].population, "");
+    assert.match(result.exclusion[0].text, /disqualifying medical condition/);
+});
+
 test("preserves numeric and arbitrary alphanumeric criterion IDs in parsing and copy output", () => {
     const result = parseText([
         "Inclusion Criteria",

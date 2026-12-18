@@ -55,6 +55,13 @@
             .trim();
     }
 
+    function isLikelyPopulationLabel(value) {
+        var label = cleanLine(value);
+        if (!label || label.length > 80 || label.split(/\s+/).length > 10) return false;
+        if (/[.!?;]/.test(label)) return false;
+        return !/\b(?:is|are|was|were|has|have|must|should|may|will|can|based|determined|listed|refer|see|satisfy|meet|require|requires|include|includes)\b/i.test(label);
+    }
+
     function getEligibilityHeading(line) {
         var heading = stripSectionNumber(line);
         if (!heading || heading.length > 180) return null;
@@ -74,6 +81,7 @@
         ];
         var type = null;
         var population = "";
+        var inlineText = "";
         for (var i = 0; i < patterns.length; i++) {
             var match = heading.match(patterns[i].prefix);
             if (!match) continue;
@@ -83,7 +91,13 @@
                     remainder.match(/^[-\u2013\u2014:]\s*(.+)$/) ||
                     remainder.match(/^\(([^()]{2,100})\)$/);
                 if (!populationMatch) continue;
-                population = populationMatch[1];
+                var candidate = cleanLine(populationMatch[1]);
+                if (isLikelyPopulationLabel(candidate)) {
+                    population = candidate;
+                } else if (/^[-\u2013\u2014:]/.test(remainder) &&
+                    !isEligibilityListIntroduction(candidate)) {
+                    inlineText = candidate;
+                }
             }
             type = patterns[i].type;
             break;
@@ -93,8 +107,7 @@
             .replace(/^(?:the\s+)?(?:study\s+)?/i, "")
             .replace(/[.:;]+$/, "")
             .trim();
-        if (population.length > 100) population = "";
-        return { type: type, population: population };
+        return { type: type, population: population, inlineText: inlineText };
     }
 
     function isKnownNonEligibilityHeading(line) {
@@ -117,7 +130,9 @@
         var value = cleanLine(line);
         return /^(?:(?:participants?|subjects?|patients?)\s+(?:must|should|have to)\s+(?:meet|satisfy|fulfill)\s+(?:all\s+)?(?:of\s+)?the\s+following\s+criteria|(?:the\s+)?following\s+(?:inclusion|exclusion)?\s*criteria|to be eligible|for eligibility)\s*[:.]?$/i.test(value) ||
             /^to be eligible\b.*\b(?:meet|satisfy|fulfill)\b.*\bcriteria\b/i.test(value) ||
-            /^(?:an individual|a participant|participants?|subjects?)\b.*\b(?:meets?|must meet|must satisfy|must fulfill|should meet)\b.*\b(?:following criteria|criteria below)\b/i.test(value);
+            /^(?:an individual|a participant|participants?|subjects?)\b.*\b(?:meets?|must meet|must satisfy|must fulfill|should meet)\b.*\b(?:following criteria|criteria below)\b/i.test(value) ||
+            /^(?:enrollment|entry|eligibility|participation)\b.*\b(?:based on|determined by|governed by)\b.*\b(?:criteria|requirements?)\b/i.test(value) ||
+            /^(?:see|refer to|section|chapter|appendix)\b.*\b(?:criteria|requirements?|methods?|contraception)\b/i.test(value);
     }
 
     function looksLikeCriteriaSubheading(line) {
@@ -369,7 +384,10 @@
             var marker = parseListMarker(rawLine);
             var headingText = marker ? marker.text : line;
             var eligibilityHeading = getEligibilityHeading(headingText);
-            if (marker && /[.!?]$/.test(marker.text)) eligibilityHeading = null;
+            if (marker && /[.!?]$/.test(marker.text) &&
+                !/^(?:(?:additional|key)\s+)*(?:inclusion|exclusion)\s+(?:criteria|requirements?)\b|^criteria\s+for\s+(?:inclusion|exclusion)\b|^entry\s+(?:criteria|requirements?)\b|^(?:participant|subject)\s+eligibility\b|^who\s+(?:may|cannot)\s+participate\b|^eligible\s+participants\b/i.test(marker.text)) {
+                eligibilityHeading = null;
+            }
             if (eligibilityHeading) {
                 currentType = eligibilityHeading.type;
                 currentPopulation = eligibilityHeading.population;
@@ -377,6 +395,7 @@
                 currentTextEntry = null;
                 skippingIntroContinuation = false;
                 previousWasBlank = false;
+                if (eligibilityHeading.inlineText) lines.splice(i + 1, 0, eligibilityHeading.inlineText);
                 continue;
             }
             if (currentType && isKnownNonEligibilityHeading(marker ? marker.text : line)) {
@@ -410,10 +429,11 @@
                 }
                 continue;
             }
-            if (currentType && !currentCriterion && !marker && isEligibilityListIntroduction(line)) {
+            var introText = marker ? marker.text : line;
+            if (currentType && !currentCriterion && isEligibilityListIntroduction(introText)) {
                 currentTextEntry = null;
-                var narrativeIntro = /^(?:to be eligible\b.*\bcriteria|(?:an individual|a participant|participants?|subjects?)\b.*\b(?:meets?|must meet|must satisfy|must fulfill|should meet)\b.*\b(?:following criteria|criteria below)\b)/i.test(line);
-                skippingIntroContinuation = narrativeIntro && !/[.!?:]$/.test(line) && !/\bcriteria\s*$/i.test(line);
+                var narrativeIntro = /^(?:to be eligible\b.*\bcriteria|(?:an individual|a participant|participants?|subjects?)\b.*\b(?:meets?|must meet|must satisfy|must fulfill|should meet)\b.*\b(?:following criteria|criteria below)|(?:enrollment|entry|eligibility|participation)\b.*\b(?:based on|determined by|governed by)\b.*\b(?:criteria|requirements?)\b)/i.test(introText);
+                skippingIntroContinuation = narrativeIntro && !/[.!?:]$/.test(introText) && !/\bcriteria\s*$/i.test(introText);
                 previousWasBlank = false;
                 continue;
             }

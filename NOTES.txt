@@ -32,9 +32,28 @@ Recommended update workflow
 6. Submit for review and publish after approval.
 
 Current extension version
-4.7.36
+4.7.58
 
 Release notes
+- Set Visibility Condition reuses the hidden preload modal across destination rows, switching the source Scheduled Activity and caching Item fields by source context.
+- Set Visibility Condition waits for the actual Activity Plan control/options, extends delayed select loading, and force-closes stuck background modals before retrying.
+- Set Visibility Condition verifies refreshed modal content and accepts unchanged dependent options only when the selected parent is already correct, fixing failures on later sequential mappings.
+- Set Visibility Condition now allows only one incomplete manual form drop at a time; other dropboxes stay visibly locked until the active mapping is complete or removed.
+- Upload package 4.7.54 includes Set Visibility Condition's signed-day matching, source-row disambiguation, and delayed iframe modal handling.
+- PLAP Builder dialogs now stack above the selection panel, including Confirm Archive/Deletion and progress/error popups.
+- PLAP Builder waits for Update Existing modal fields and target options to finish loading before applying changes.
+- Set Visibility Condition preserves signed day numbers when matching scheduled activities, waits longer for delayed iframe modals, and avoids retrying truly ambiguous matches.
+- Copy A-Plan adds a per-segment Paste SE action that safely applies the copied destination Study Event to active forms in that segment.
+- Fixed PLAP Builder startup by passing its locally scoped hide keybind through the selection GUI result.
+- PLAP Builder's selection panel now blocks clicks from reaching the page behind it and keeps its interaction shield synchronized with the F4 hide/show shortcut.
+- Import Mapping's Imported Mappings list supports multi-select bulk updates for Activity Plan, Cohort Type, and Cohort; Confirm uses the updated values.
+- Add Mapping now provides a copyable failed-item list and retry control, and existing duplicates remain selectable for deliberate addition.
+- Add Mapping now provides a copyable failed-item list and retry control, and existing duplicates remain selectable for deliberate addition.
+- Import I/E progress now lets users copy failed item details and retry failed items after the batch finishes.
+- Copy Mapping and Import Mapping can filter source, staged, and imported mappings by Check Item Type: Code List, Value, Lab Test, or Unclassified.
+- Set Visibility Condition handles rapid form drops with two isolated loaders, faster ready-state polling, and Item Value loading limited to selected/default items.
+- Improved INC/EXC parsing when numbered section headings contain introductory prose: prose is no longer mistaken for a population label or criterion ID, and inline criteria after headings remain extractable.
+- Download Report now supports Study Design outputs in CDISC ODM XML, Activity Plan Excel, Activity Plan Audits Excel, and Cohort Assignment Excel. Excel formats select the first available plan/version/epoch/cohort per study; Cohort Assignment includes all assignments.
 - PLAP Builder adds segment-scoped Paste SE and Undo SE controls. Paste SE requires a study event copied from the Study Events list, confirms before replacing form events, and preserves per-form undo state.
 - PLAP Builder preserves untouched blank Pre/Post-Window fields during existing-form updates and adds a Timepoint Offset field. Randomization-plan offsets are inferred from each row's Example Time and Timepoint relative to its Reference Activity; unavailable values are left untouched.
 - The Time Relative to Segment fields now show the displayed Timepoint minus its Timepoint Offset, keeping the base offset separate from the offset field.

@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ClinSpark Extension",
-  "version": "4.7.36",
+  "version": "4.7.58",
   "description": "Runs the ClinSpark production, test, CRC fallback, and validation automators.",
   "icons": {
     "16": "icons/icon16.png",
